@@ -20,11 +20,15 @@ interface Interval {
 }
 
 function round2(value: number): number {
-  return Math.round(value * 100) / 100;
+  return Number.isFinite(value) ? Math.round(value * 100) / 100 : 0;
 }
 
 function round4(value: number): number {
-  return Math.round(value * 10000) / 10000;
+  return Number.isFinite(value) ? Math.round(value * 10000) / 10000 : 0;
+}
+
+function safeNonNeg(value: number | undefined): number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
 }
 
 function mergeIntervals(intervals: Interval[]): Interval[] {
@@ -61,28 +65,42 @@ function sumIntervals(intervals: Interval[]): number {
   return total;
 }
 
-function isContainerSpan(span: Span, allSpans: Span[]): boolean {
-  if (span.kind !== "agent") {
-    return false;
-  }
-  return allSpans.some(
-    (other) =>
-      other.id !== span.id &&
-      (other.parentId === span.id ||
-        (other.agentId !== span.agentId &&
-          other.startMs >= span.startMs &&
-          other.endMs <= span.endMs)),
-  );
-}
-
 function selectWorkSpans(spans: Span[]): Span[] {
-  const nonContainers = spans.filter(
-    (s) => s.durationMs > 0 && !isContainerSpan(s, spans),
-  );
+  // Pre-index parent IDs in O(N) so container detection is O(N) rather than O(N^2),
+  // and never misclassifies an unrelated parallel leaf agent span as a container.
+  const parentIds = new Set<string>();
+  const spansByAgent = new Map<string, Span[]>();
+  for (const s of spans) {
+    if (s.parentId) {
+      parentIds.add(s.parentId);
+    }
+    const list = spansByAgent.get(s.agentId) ?? [];
+    list.push(s);
+    spansByAgent.set(s.agentId, list);
+  }
+
+  const isContainer = (span: Span): boolean => {
+    if (span.kind !== "agent") {
+      return false;
+    }
+    if (parentIds.has(span.id)) {
+      return true;
+    }
+    const sameAgent = spansByAgent.get(span.agentId) ?? [];
+    return sameAgent.some(
+      (other) =>
+        other.id !== span.id &&
+        other.startMs >= span.startMs &&
+        other.endMs <= span.endMs &&
+        other.durationMs < span.durationMs,
+    );
+  };
+
+  const nonContainers = spans.filter((s) => safeNonNeg(s.durationMs) > 0 && !isContainer(s));
   if (nonContainers.length > 0) {
     return nonContainers;
   }
-  return spans.filter((s) => s.durationMs > 0);
+  return spans.filter((s) => safeNonNeg(s.durationMs) > 0);
 }
 
 function computeLanesAndConcurrency(
@@ -116,13 +134,22 @@ function computeLanesAndConcurrency(
     );
     laneIntervals.set(agentId, merged);
 
-    const activeMs = Math.round(sumIntervals(merged));
-    const laneStart =
-      agentSpans.length > 0 ? Math.min(...agentSpans.map((s) => s.startMs)) : run.startMs;
-    const laneEnd =
-      agentSpans.length > 0 ? Math.max(...agentSpans.map((s) => s.endMs)) : run.startMs;
+    const rawActiveMs = sumIntervals(merged);
+    const activeMs = Math.round(rawActiveMs);
+    let laneStart = run.startMs;
+    let laneEnd = run.startMs;
+    if (agentSpans.length > 0) {
+      laneStart = agentSpans[0]!.startMs;
+      laneEnd = agentSpans[0]!.endMs;
+      for (let idx = 1; idx < agentSpans.length; idx++) {
+        const sp = agentSpans[idx]!;
+        if (sp.startMs < laneStart) laneStart = sp.startMs;
+        if (sp.endMs > laneEnd) laneEnd = sp.endMs;
+      }
+    }
     const laneWallMs = Math.max(0, Math.round(laneEnd - laneStart));
-    const idleMs = Math.max(0, run.wallMs - activeMs);
+    const safeWallMs = safeNonNeg(run.wallMs);
+    const idleMs = Math.max(0, Math.round(safeWallMs - rawActiveMs));
 
     let inputTokens = 0;
     let outputTokens = 0;
@@ -131,17 +158,17 @@ function computeLanesAndConcurrency(
     let errorCount = 0;
 
     for (const s of agentSpans) {
-      inputTokens += s.inputTokens ?? 0;
-      outputTokens += s.outputTokens ?? 0;
-      cachedTokens += s.cachedTokens ?? 0;
-      costUsd += estimateSpanCostUsd(s);
+      inputTokens += safeNonNeg(s.inputTokens);
+      outputTokens += safeNonNeg(s.outputTokens);
+      cachedTokens += safeNonNeg(s.cachedTokens);
+      costUsd += estimateSpanCostUsd(s, run.sourceFormat);
       if (s.status === "error") {
         errorCount += 1;
       }
     }
 
     const utilizationPct =
-      run.wallMs > 0 ? round2((activeMs / run.wallMs) * 100) : 0;
+      safeWallMs > 0 ? round2(Math.min(100, (rawActiveMs / safeWallMs) * 100)) : 0;
 
     lanes.push({
       agentId,
@@ -219,9 +246,10 @@ function computeLanesAndConcurrency(
 }
 
 function computeCriticalPath(run: AgentRun, workSpans: Span[]): CriticalPathSummary {
-  if (workSpans.length === 0 || run.wallMs <= 0) {
+  const safeWallMs = safeNonNeg(run.wallMs);
+  if (workSpans.length === 0 || safeWallMs <= 0) {
     return {
-      totalWallMs: Math.round(run.wallMs),
+      totalWallMs: Math.round(safeWallMs),
       criticalDurationMs: 0,
       criticalSpanIds: [],
       bottleneckAgentId: run.agents[0] ?? "main",
@@ -231,7 +259,7 @@ function computeCriticalPath(run: AgentRun, workSpans: Span[]): CriticalPathSumm
     };
   }
 
-  // Sort by endMs asc, then startMs asc, then id asc for weighted interval scheduling
+  // Sort by endMs asc, then startMs asc, then id asc for O(N log N) weighted interval scheduling
   const sorted = [...workSpans].sort(
     (a, b) => a.endMs - b.endMs || a.startMs - b.startMs || a.id.localeCompare(b.id),
   );
@@ -239,35 +267,53 @@ function computeCriticalPath(run: AgentRun, workSpans: Span[]): CriticalPathSumm
   const n = sorted.length;
   const dp = new Array<number>(n).fill(0);
   const prev = new Array<number>(n).fill(-1);
+  // prefixBestIdx[i] = index in [0..i] maximizing dp[idx]
+  const prefixBestIdx = new Array<number>(n).fill(0);
+
+  // Binary search for largest index j < i with sorted[j].endMs <= targetStartMs
+  const findLastNonOverlapping = (hiExclusive: number, targetStartMs: number): number => {
+    let lo = 0;
+    let hi = hiExclusive - 1;
+    let ans = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >>> 1;
+      if (sorted[mid]!.endMs <= targetStartMs) {
+        ans = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    return ans;
+  };
 
   for (let i = 0; i < n; i++) {
     const cur = sorted[i]!;
-    let bestScore = cur.durationMs;
+    const curDur = safeNonNeg(cur.durationMs);
+    let bestScore = curDur;
     let bestPrev = -1;
 
-    for (let j = i - 1; j >= 0; j--) {
-      const cand = sorted[j]!;
-      if (cand.endMs <= cur.startMs + 1) {
-        const continuityBonus =
-          cand.agentId === cur.agentId || cur.parentId === cand.id ? 0.001 : 0;
-        const score = dp[j]! + cur.durationMs + continuityBonus;
-        if (score > bestScore) {
-          bestScore = score;
-          bestPrev = j;
-        }
+    const compat = findLastNonOverlapping(i, cur.startMs);
+    if (compat >= 0) {
+      const bestCompatIdx = prefixBestIdx[compat]!;
+      const candScore = dp[bestCompatIdx]! + curDur;
+      if (candScore > bestScore) {
+        bestScore = candScore;
+        bestPrev = bestCompatIdx;
       }
     }
 
     dp[i] = bestScore;
     prev[i] = bestPrev;
-  }
-
-  let bestEndIdx = 0;
-  for (let i = 1; i < n; i++) {
-    if (dp[i]! > dp[bestEndIdx]!) {
-      bestEndIdx = i;
+    if (i === 0) {
+      prefixBestIdx[i] = 0;
+    } else {
+      const prevBest = prefixBestIdx[i - 1]!;
+      prefixBestIdx[i] = dp[i]! > dp[prevBest]! ? i : prevBest;
     }
   }
+
+  const bestEndIdx = prefixBestIdx[n - 1]!;
 
   const criticalSpans: Span[] = [];
   let cursor = bestEndIdx;
@@ -280,11 +326,9 @@ function computeCriticalPath(run: AgentRun, workSpans: Span[]): CriticalPathSumm
   const perAgentMs = new Map<string, number>();
   let criticalDurationMs = 0;
   for (const span of criticalSpans) {
-    criticalDurationMs += span.durationMs;
-    perAgentMs.set(
-      span.agentId,
-      (perAgentMs.get(span.agentId) ?? 0) + span.durationMs,
-    );
+    const dur = safeNonNeg(span.durationMs);
+    criticalDurationMs += dur;
+    perAgentMs.set(span.agentId, (perAgentMs.get(span.agentId) ?? 0) + dur);
   }
 
   const agentBreakdown: CriticalPathAgentShare[] = Array.from(perAgentMs.entries())
@@ -292,8 +336,8 @@ function computeCriticalPath(run: AgentRun, workSpans: Span[]): CriticalPathSumm
       agentId,
       criticalMs: Math.round(criticalMs),
       sharePct:
-        run.wallMs > 0
-          ? round2(Math.min(100, (criticalMs / run.wallMs) * 100))
+        safeWallMs > 0
+          ? round2(Math.min(100, (criticalMs / safeWallMs) * 100))
           : 0,
     }))
     .sort((a, b) => b.criticalMs - a.criticalMs || a.agentId.localeCompare(b.agentId));
@@ -305,7 +349,7 @@ function computeCriticalPath(run: AgentRun, workSpans: Span[]): CriticalPathSumm
   };
 
   return {
-    totalWallMs: Math.round(run.wallMs),
+    totalWallMs: Math.round(safeWallMs),
     criticalDurationMs: Math.round(criticalDurationMs),
     criticalSpanIds: criticalSpans.map((s) => s.id),
     bottleneckAgentId: top.agentId,
@@ -335,20 +379,22 @@ function isFileReadSpan(span: Span): boolean {
 }
 
 function getReadTokenEstimate(span: Span): number {
-  if (span.inputTokens !== undefined && span.inputTokens > 0) {
-    return Math.round(span.inputTokens);
+  const input = safeNonNeg(span.inputTokens);
+  if (input > 0) {
+    return Math.round(input);
   }
-  if (span.outputTokens !== undefined && span.outputTokens > 0) {
-    return Math.round(span.outputTokens);
+  const output = safeNonNeg(span.outputTokens);
+  if (output > 0) {
+    return Math.round(output);
   }
   const attrs = span.attributes;
   if (attrs) {
     const fileTokens = attrs["file.tokens"] ?? attrs["swarm.file_tokens"];
-    if (typeof fileTokens === "number" && fileTokens > 0) {
+    if (typeof fileTokens === "number" && Number.isFinite(fileTokens) && fileTokens > 0) {
       return Math.round(fileTokens);
     }
     const bytes = attrs["file.size"] ?? attrs["bytes"];
-    if (typeof bytes === "number" && bytes > 0) {
+    if (typeof bytes === "number" && Number.isFinite(bytes) && bytes > 0) {
       return Math.max(1, Math.round(bytes / 4));
     }
   }
@@ -373,7 +419,7 @@ function detectDuplicateReads(spans: Span[]): {
   let totalWastedTokens = 0;
 
   for (const [filePath, reads] of byFile.entries()) {
-    const sorted = [...reads].sort((a, b) => a.startMs - b.startMs);
+    const sorted = [...reads].sort((a, b) => a.startMs - b.startMs || a.id.localeCompare(b.id));
     const uniqueAgents = Array.from(new Set(sorted.map((s) => s.agentId)));
     if (uniqueAgents.length < 2 && sorted.length < 3) {
       continue;
@@ -385,7 +431,7 @@ function detectDuplicateReads(spans: Span[]): {
       0,
     );
     const wastedMs = Math.round(
-      redundant.reduce((acc, span) => acc + span.durationMs, 0),
+      redundant.reduce((acc, span) => acc + safeNonNeg(span.durationMs), 0),
     );
     totalWastedTokens += wastedTokens;
 
@@ -396,10 +442,11 @@ function detectDuplicateReads(spans: Span[]): {
           ? "medium"
           : "low";
 
+    const agentNoun = uniqueAgents.length === 1 ? "agent" : "agents";
     findings.push({
       kind: "DUPLICATE_READ",
       severity,
-      title: `Duplicate reads of ${filePath} (${sorted.length}x across ${uniqueAgents.length} agents)`,
+      title: `Duplicate reads of ${filePath} (${sorted.length}x across ${uniqueAgents.length} ${agentNoun})`,
       summary: `${filePath} was read ${sorted.length} times by ${uniqueAgents.join(", ")}, wasting ~${wastedTokens.toLocaleString("en-US")} tokens across ${redundant.length} redundant read(s).`,
       agentIds: uniqueAgents,
       spanIds: sorted.map((s) => s.id),
@@ -446,7 +493,7 @@ function detectRetryLoops(spans: Span[]): {
 
   for (const span of errorSpans) {
     const subject = (span.command ?? span.toolName ?? span.name).trim();
-    const errSig = normalizeErrorSignature(span.errorMessage ?? span.name);
+    const errSig = normalizeErrorSignature(span.errorMessage?.trim() || span.name);
     const key = `${span.agentId}::${subject.toLowerCase()}::${errSig.toLowerCase()}`;
     const existing = groups.get(key);
     if (existing) {
@@ -471,10 +518,10 @@ function detectRetryLoops(spans: Span[]): {
     const sorted = [...group.spans].sort((a, b) => a.startMs - b.startMs);
     const redundant = sorted.slice(1);
     const totalLoopMs = Math.round(
-      sorted.reduce((acc, s) => acc + s.durationMs, 0),
+      sorted.reduce((acc, s) => acc + safeNonNeg(s.durationMs), 0),
     );
     const redundantTokens = redundant.reduce(
-      (acc, s) => acc + (s.inputTokens ?? 0) + (s.outputTokens ?? 0),
+      (acc, s) => acc + safeNonNeg(s.inputTokens) + safeNonNeg(s.outputTokens),
       0,
     );
     wastedRetryTokens += redundantTokens;
@@ -512,7 +559,8 @@ function detectIdleWait(
   concurrency: ConcurrencySummary,
   criticalPath: CriticalPathSummary,
 ): AutopsyFinding[] {
-  if (lanes.length < 2 || run.wallMs <= 0) {
+  const safeWallMs = safeNonNeg(run.wallMs);
+  if (lanes.length < 2 || safeWallMs <= 0) {
     return [];
   }
 
@@ -520,7 +568,7 @@ function detectIdleWait(
     (lane) =>
       lane.agentId !== criticalPath.bottleneckAgentId &&
       lane.utilizationPct < 55 &&
-      lane.idleMs >= run.wallMs * 0.4,
+      lane.idleMs >= safeWallMs * 0.4,
   );
 
   if (idleLanes.length === 0 && concurrency.parallelEfficiencyPct >= 60) {
@@ -535,7 +583,7 @@ function detectIdleWait(
   const avgIdleMs = Math.round(
     targetLanes.reduce((acc, l) => acc + l.idleMs, 0) / Math.max(1, targetLanes.length),
   );
-  const idlePct = round2((avgIdleMs / run.wallMs) * 100);
+  const idlePct = round2(Math.min(100, (avgIdleMs / safeWallMs) * 100));
   const severity: FindingSeverity =
     concurrency.parallelEfficiencyPct < 45 ? "high" : "medium";
 
@@ -554,18 +602,23 @@ function detectIdleWait(
   ];
 }
 
-function estimateSpanCostUsd(span: Span): number {
-  if (span.costUsd !== undefined && Number.isFinite(span.costUsd)) {
+function estimateSpanCostUsd(span: Span, sourceFormat?: AgentRun["sourceFormat"]): number {
+  if (span.costUsd !== undefined && Number.isFinite(span.costUsd) && span.costUsd >= 0) {
     return span.costUsd;
   }
-  const input = span.inputTokens ?? 0;
-  const output = span.outputTokens ?? 0;
-  const cached = span.cachedTokens ?? 0;
+  const input = safeNonNeg(span.inputTokens);
+  const output = safeNonNeg(span.outputTokens);
+  const cached = safeNonNeg(span.cachedTokens);
   if (input === 0 && output === 0 && cached === 0) {
     return 0;
   }
-  // Standard frontier coding model baseline ($3/M input, $15/M output, $0.30/M cached)
-  const billableInput = Math.max(0, input - cached);
+  // Standard frontier coding model baseline ($3/M input, $15/M output, $0.30/M cached).
+  // Anthropic / Claude Code reports input_tokens exclusive of cache_read_input_tokens;
+  // OpenAI / Codex / OTLP typically report cached tokens as a subset of input_tokens.
+  const isAnthropicExclusive =
+    sourceFormat === "claude-code" ||
+    (span.model ?? "").toLowerCase().includes("claude");
+  const billableInput = isAnthropicExclusive ? input : Math.max(0, input - cached);
   return (
     (billableInput * 3.0) / 1_000_000 +
     (cached * 0.3) / 1_000_000 +
@@ -602,11 +655,12 @@ export function analyzeRun(run: AgentRun): AutopsyReport {
         : criticalPath.bottleneckPct >= 40
           ? "high"
           : "medium";
+    const criticalSet = new Set(criticalPath.criticalSpanIds);
     const bottleneckSpans = run.spans
       .filter(
         (s) =>
           s.agentId === criticalPath.bottleneckAgentId &&
-          criticalPath.criticalSpanIds.includes(s.id),
+          criticalSet.has(s.id),
       )
       .map((s) => s.id);
 
@@ -637,10 +691,10 @@ export function analyzeRun(run: AgentRun): AutopsyReport {
   let errorCount = 0;
 
   for (const span of run.spans) {
-    inputTokens += span.inputTokens ?? 0;
-    outputTokens += span.outputTokens ?? 0;
-    cachedTokens += span.cachedTokens ?? 0;
-    estimatedCostUsd += estimateSpanCostUsd(span);
+    inputTokens += safeNonNeg(span.inputTokens);
+    outputTokens += safeNonNeg(span.outputTokens);
+    cachedTokens += safeNonNeg(span.cachedTokens);
+    estimatedCostUsd += estimateSpanCostUsd(span, run.sourceFormat);
     if (span.status === "error") {
       errorCount += 1;
     }

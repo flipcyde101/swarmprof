@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import type {
   AgentRun,
@@ -48,36 +49,68 @@ export function normalizeFilePath(raw: string | undefined): string | undefined {
     return undefined;
   }
   let normalized = raw.trim().replace(/\\/g, "/");
-  normalized = normalized.replace(/^\.\//, "");
+  normalized = normalized.replace(/^(?:\.\/)+/, "");
   normalized = normalized.replace(/\/+/g, "/");
   return normalized.length > 0 ? normalized : undefined;
 }
 
+function normalizeEpochNumberToMs(value: number): number | undefined {
+  if (!Number.isFinite(value)) {
+    return undefined;
+  }
+  const abs = Math.abs(value);
+  if (abs >= 1e17) {
+    return value / 1e6; // nanoseconds -> ms
+  }
+  if (abs >= 1e14) {
+    return value / 1e3; // microseconds -> ms
+  }
+  if (abs >= 1e11) {
+    return value; // milliseconds
+  }
+  if (abs >= 1e9) {
+    return value * 1000; // seconds -> ms
+  }
+  return value;
+}
+
 function parseTimestampMs(value: unknown): number | undefined {
   if (typeof value === "number" && Number.isFinite(value)) {
-    if (value > 1e15) {
-      return Math.round(value / 1e6);
-    }
-    if (value > 1e12) {
-      return value;
-    }
-    if (value > 1e9 && value < 1e11) {
-      return value * 1000;
-    }
-    return value;
+    return normalizeEpochNumberToMs(value);
   }
   if (typeof value === "string" && value.trim().length > 0) {
     const trimmed = value.trim();
     if (/^\d+$/.test(trimmed)) {
       try {
         const big = BigInt(trimmed);
-        if (big > 1_000_000_000_000_000n) {
-          return Number(big / 1_000n) / 1000;
+        if (big >= 100_000_000_000_000_000n) {
+          // nanoseconds
+          const ms = Number(big / 1_000n) / 1000;
+          return Number.isFinite(ms) ? ms : undefined;
         }
-        return Number(big);
+        if (big >= 100_000_000_000_000n) {
+          // microseconds
+          const ms = Number(big) / 1000;
+          return Number.isFinite(ms) ? ms : undefined;
+        }
+        if (big >= 100_000_000_000n) {
+          // milliseconds
+          const ms = Number(big);
+          return Number.isFinite(ms) ? ms : undefined;
+        }
+        if (big >= 1_000_000_000n) {
+          // seconds
+          const ms = Number(big) * 1000;
+          return Number.isFinite(ms) ? ms : undefined;
+        }
+        const ms = Number(big);
+        return Number.isFinite(ms) ? ms : undefined;
       } catch {
         return undefined;
       }
+    }
+    if (/^\d+\.\d+$/.test(trimmed)) {
+      return normalizeEpochNumberToMs(Number(trimmed));
     }
     const parsedDate = Date.parse(trimmed);
     if (Number.isFinite(parsedDate)) {
@@ -87,15 +120,20 @@ function parseTimestampMs(value: unknown): number | undefined {
   return undefined;
 }
 
-function nanoToMs(value: unknown): number {
+function nanoToMs(value: unknown): number | undefined {
   if (typeof value === "string" && /^\d+$/.test(value.trim())) {
-    const ns = BigInt(value.trim());
-    return Number(ns / 1_000n) / 1000;
+    try {
+      const ns = BigInt(value.trim());
+      const ms = Number(ns / 1_000n) / 1000;
+      return Number.isFinite(ms) ? ms : undefined;
+    } catch {
+      return undefined;
+    }
   }
   if (typeof value === "number" && Number.isFinite(value)) {
     return value / 1_000_000;
   }
-  return 0;
+  return undefined;
 }
 
 function inferKind(
@@ -173,32 +211,36 @@ function buildRun(
     .map((span, idx) => {
       const startMs = Number.isFinite(span.startMs) ? span.startMs : 0;
       const rawEnd = Number.isFinite(span.endMs) ? span.endMs : startMs;
-      const endMs = rawEnd >= startMs ? rawEnd : startMs;
-      const durationMs =
+      const clampedEnd = rawEnd >= startMs ? rawEnd : startMs;
+      const explicitDur =
         Number.isFinite(span.durationMs) && span.durationMs >= 0
           ? span.durationMs
-          : Math.max(0, endMs - startMs);
+          : Math.max(0, clampedEnd - startMs);
+      const finalEnd = Math.max(clampedEnd, startMs + explicitDur);
       return {
         ...span,
         id: span.id || `span-${idx + 1}`,
         traceId: span.traceId || traceIdHint || "trace-unknown",
         agentId: span.agentId || "main",
         startMs,
-        endMs: Math.max(endMs, startMs + durationMs),
-        durationMs,
+        endMs: finalEnd,
+        durationMs: Math.max(0, finalEnd - startMs),
         filePath: normalizeFilePath(span.filePath),
       };
     })
     .sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs || a.id.localeCompare(b.id));
 
-  const startMs =
-    normalizedSpans.length > 0
-      ? Math.min(...normalizedSpans.map((s) => s.startMs))
-      : 0;
-  const endMs =
-    normalizedSpans.length > 0
-      ? Math.max(...normalizedSpans.map((s) => s.endMs))
-      : 0;
+  let startMs = 0;
+  let endMs = 0;
+  if (normalizedSpans.length > 0) {
+    startMs = normalizedSpans[0]!.startMs;
+    endMs = normalizedSpans[0]!.endMs;
+    for (let i = 1; i < normalizedSpans.length; i++) {
+      const s = normalizedSpans[i]!;
+      if (s.startMs < startMs) startMs = s.startMs;
+      if (s.endMs > endMs) endMs = s.endMs;
+    }
+  }
   const seenSpanAgents = new Set(normalizedSpans.map((s) => s.agentId));
   const orderedAgents: string[] = [];
   if (preferredAgents) {
@@ -305,8 +347,13 @@ export function extractOtlpSpans(payload: unknown): Span[] {
             ...extractOtlpAttributes(rawSpan.attributes),
           };
 
-          const startMs = nanoToMs(rawSpan.startTimeUnixNano);
-          const endMs = nanoToMs(rawSpan.endTimeUnixNano);
+          const parsedStart = nanoToMs(rawSpan.startTimeUnixNano);
+          const parsedEnd = nanoToMs(rawSpan.endTimeUnixNano);
+          if (parsedStart === undefined && parsedEnd === undefined) {
+            continue;
+          }
+          const startMs = parsedStart ?? parsedEnd ?? 0;
+          const endMs = Math.max(startMs, parsedEnd ?? startMs);
           const durationMs = Math.max(0, endMs - startMs);
 
           const agentId =
@@ -390,7 +437,7 @@ export function extractOtlpSpans(payload: unknown): Span[] {
           }
 
           spans.push({
-            id: asString(rawSpan.spanId) ?? `otlp-${spans.length + 1}`,
+            id: asString(rawSpan.spanId) ?? `otlp-${randomUUID()}`,
             traceId: asString(rawSpan.traceId) ?? "otlp-trace",
             parentId: asString(rawSpan.parentSpanId),
             agentId,
@@ -480,8 +527,16 @@ export function parseClaudeCodeJsonl(records: UnknownRecord[]): AgentRun {
   >();
 
   let sessionTraceId = "claude-session";
-  let lastTimestampByAgent = new Map<string, number>();
-  let fallbackClock = 0;
+  const lastTimestampByAgent = new Map<string, number>();
+  let firstRealTs: number | undefined;
+  for (const r of records) {
+    const candidate = parseTimestampMs(r?.timestamp) ?? parseTimestampMs(r?.createdAt);
+    if (candidate !== undefined) {
+      firstRealTs = candidate;
+      break;
+    }
+  }
+  let fallbackClock = firstRealTs ?? 0;
 
   for (let i = 0; i < records.length; i++) {
     const rec = records[i];
@@ -504,19 +559,32 @@ export function parseClaudeCodeJsonl(records: UnknownRecord[]): AgentRun {
         ? `subagent-${(sessionId ?? String(i)).slice(0, 8)}`
         : "main");
 
-    const ts =
-      parseTimestampMs(rec.timestamp) ??
-      parseTimestampMs(rec.createdAt) ??
-      (fallbackClock += 1000);
+    const message = isRecord(rec.message) ? rec.message : undefined;
+    const role = asString(message?.role) ?? asString(rec.type);
+    const content = message?.content;
+    const isActionableRecord =
+      (role === "assistant" && Boolean(message)) ||
+      ((role === "user" || rec.type === "user") && Array.isArray(content));
+
+    const explicitTs =
+      parseTimestampMs(rec.timestamp) ?? parseTimestampMs(rec.createdAt);
+    if (!isActionableRecord) {
+      if (explicitTs !== undefined) {
+        fallbackClock = Math.max(fallbackClock, explicitTs);
+      }
+      continue;
+    }
+
+    const ts = explicitTs !== undefined ? explicitTs : (fallbackClock += 1000);
+    if (explicitTs !== undefined) {
+      fallbackClock = Math.max(fallbackClock, explicitTs);
+    }
 
     const prevAgentTs = lastTimestampByAgent.get(agentId);
     lastTimestampByAgent.set(agentId, ts);
 
     const uuid = asString(rec.uuid) ?? `cc-${i + 1}`;
     const parentUuid = asString(rec.parentUuid);
-    const message = isRecord(rec.message) ? rec.message : undefined;
-    const role = asString(message?.role) ?? asString(rec.type);
-    const content = message?.content;
 
     if (role === "assistant" && message) {
       const usage = isRecord(message.usage) ? message.usage : undefined;
@@ -525,12 +593,15 @@ export function parseClaudeCodeJsonl(records: UnknownRecord[]): AgentRun {
       const cachedTokens = asNumber(usage?.cache_read_input_tokens);
       const model = asString(message.model);
 
-      const durationMs =
-        asNumber(rec.durationMs) ??
-        (prevAgentTs !== undefined && ts > prevAgentTs
-          ? Math.min(ts - prevAgentTs, 60_000)
-          : 1000);
-      const startMs = Math.max(0, ts - durationMs);
+      const rawDuration = asNumber(rec.durationMs);
+      const requestedDuration =
+        rawDuration !== undefined
+          ? Math.max(0, rawDuration)
+          : prevAgentTs !== undefined && ts > prevAgentTs
+            ? Math.min(ts - prevAgentTs, 60_000)
+            : 1000;
+      const startMs = Math.max(0, ts - requestedDuration);
+      const durationMs = Math.max(0, ts - startMs);
 
       spans.push({
         id: uuid,
@@ -673,8 +744,16 @@ export function parseCodexOrOpenCodeJsonl(records: UnknownRecord[]): AgentRun {
   >();
 
   let traceId = "codex-session";
-  let turnStartMs: number | undefined;
-  let clock = 0;
+  const turnStartByAgent = new Map<string, number>();
+  let firstRealTs: number | undefined;
+  for (const r of records) {
+    const candidate = parseTimestampMs(r?.timestamp) ?? parseTimestampMs(r?.ts);
+    if (candidate !== undefined) {
+      firstRealTs = candidate;
+      break;
+    }
+  }
+  let clock = firstRealTs ?? 0;
 
   for (let i = 0; i < records.length; i++) {
     const rec = records[i];
@@ -691,10 +770,11 @@ export function parseCodexOrOpenCodeJsonl(records: UnknownRecord[]): AgentRun {
       asString(rec.agentId) ??
       asString(rec.agent) ??
       "codex";
-    const ts =
-      parseTimestampMs(rec.timestamp) ??
-      parseTimestampMs(rec.ts) ??
-      (clock += 500);
+    const explicitTs = parseTimestampMs(rec.timestamp) ?? parseTimestampMs(rec.ts);
+    const ts = explicitTs !== undefined ? explicitTs : (clock += 500);
+    if (explicitTs !== undefined) {
+      clock = Math.max(clock, explicitTs);
+    }
     const type = asString(rec.type) ?? "";
 
     // OpenCode part records
@@ -748,14 +828,15 @@ export function parseCodexOrOpenCodeJsonl(records: UnknownRecord[]): AgentRun {
 
     // Codex CLI JSONL events
     if (type === "turn.started") {
-      turnStartMs = ts;
+      turnStartByAgent.set(agentId, ts);
       continue;
     }
 
     if (type === "turn.completed") {
       const usage = isRecord(rec.usage) ? rec.usage : undefined;
-      const startMs = turnStartMs ?? Math.max(0, ts - 1000);
-      const durationMs = Math.max(1, ts - startMs);
+      const startMs = turnStartByAgent.get(agentId) ?? Math.max(0, ts - 1000);
+      const endMs = Math.max(startMs, ts);
+      const durationMs = Math.max(1, endMs - startMs);
       spans.push({
         id: asString(rec.id) ?? `turn-${i + 1}`,
         traceId,
@@ -763,7 +844,7 @@ export function parseCodexOrOpenCodeJsonl(records: UnknownRecord[]): AgentRun {
         name: asString(rec.model) ? `llm:${asString(rec.model)}` : "llm:codex-turn",
         kind: "llm",
         startMs,
-        endMs: ts,
+        endMs,
         durationMs,
         status: "ok",
         model: asString(rec.model),
@@ -771,7 +852,7 @@ export function parseCodexOrOpenCodeJsonl(records: UnknownRecord[]): AgentRun {
         outputTokens: asNumber(usage?.output_tokens),
         cachedTokens: asNumber(usage?.cached_input_tokens),
       });
-      turnStartMs = undefined;
+      turnStartByAgent.delete(agentId);
       continue;
     }
 
@@ -862,9 +943,14 @@ export function parseCodexOrOpenCodeJsonl(records: UnknownRecord[]): AgentRun {
           pendingCalls.delete(callId);
           const endMs = Math.max(pending.startMs + 1, ts);
           const outputStr = asString(payload.output) ?? "";
+          const inferredKind = inferKind(pending.toolName, pending.command);
+          const isCommandSpan = inferredKind === "command";
           const isError =
             payload.is_error === true ||
-            /exit code:\s*[1-9]|error\s+TS\d+|FAIL\b/i.test(outputStr);
+            (isCommandSpan &&
+              (/exit code:\s*[1-9]/i.test(outputStr) ||
+                /\berror\s+TS\d+/.test(outputStr) ||
+                /\bFAIL\b/.test(outputStr)));
           spans.push({
             id: pending.id,
             traceId,
@@ -874,7 +960,7 @@ export function parseCodexOrOpenCodeJsonl(records: UnknownRecord[]): AgentRun {
               : pending.command
                 ? `${pending.toolName}: ${pending.command}`
                 : pending.toolName,
-            kind: inferKind(pending.toolName, pending.command),
+            kind: inferredKind,
             startMs: pending.startMs,
             endMs,
             durationMs: endMs - pending.startMs,
@@ -888,6 +974,29 @@ export function parseCodexOrOpenCodeJsonl(records: UnknownRecord[]): AgentRun {
         }
       }
     }
+  }
+
+  for (const pending of pendingCalls.values()) {
+    const endMs = pending.startMs + 250;
+    spans.push({
+      id: pending.id,
+      traceId,
+      parentId: pending.parentId,
+      agentId: pending.agentId,
+      name: pending.filePath
+        ? `${pending.toolName} ${pending.filePath}`
+        : pending.command
+          ? `${pending.toolName}: ${pending.command}`
+          : pending.toolName,
+      kind: inferKind(pending.toolName, pending.command),
+      startMs: pending.startMs,
+      endMs,
+      durationMs: 250,
+      status: "ok",
+      toolName: pending.toolName,
+      filePath: pending.filePath,
+      command: pending.command,
+    });
   }
 
   return buildRun(spans, "codex", PARSER_VERSIONS.codex, traceId);
@@ -988,30 +1097,44 @@ export function parseChromeTrace(payload: unknown): AgentRun {
       const stack = openStack.get(key);
       const open = stack?.pop();
       if (open) {
+        const mergedArgs: UnknownRecord = {
+          ...(open.args ?? {}),
+          ...(args ?? {}),
+        };
         const endMs = Math.max(open.startMs, tsMs);
         const durMs = endMs - open.startMs;
+        const toolName = asString(mergedArgs.toolName);
+        const command = asString(mergedArgs.command);
+        const model = asString(mergedArgs.model);
+        const statusRaw = asString(mergedArgs.status);
+        const status: SpanStatus =
+          statusRaw === "error" || statusRaw === "cancelled" ? statusRaw : "ok";
         spans.push({
-          id: asString(open.args?.spanId) ?? `ct-${i + 1}`,
-          traceId: asString(open.args?.traceId) ?? "chrome-trace",
+          id: asString(mergedArgs.spanId) ?? `ct-${i + 1}`,
+          traceId: asString(mergedArgs.traceId) ?? "chrome-trace",
+          parentId: asString(mergedArgs.parentId),
           agentId,
           name: open.name,
           kind: inferKind(
-            asString(open.args?.toolName),
-            asString(open.args?.command),
-            asString(open.args?.model),
+            toolName,
+            command,
+            model,
             open.name,
-            open.cat,
+            asString(mergedArgs.kind) ?? open.cat,
           ),
           startMs: open.startMs,
           endMs,
           durationMs: durMs,
-          status: asString(open.args?.status) === "error" ? "error" : "ok",
-          toolName: asString(open.args?.toolName),
-          filePath: normalizeFilePath(asString(open.args?.filePath)),
-          command: asString(open.args?.command),
-          errorMessage: asString(open.args?.errorMessage),
-          inputTokens: asNumber(open.args?.inputTokens),
-          outputTokens: asNumber(open.args?.outputTokens),
+          status,
+          toolName,
+          filePath: normalizeFilePath(asString(mergedArgs.filePath)),
+          command,
+          errorMessage: asString(mergedArgs.errorMessage),
+          inputTokens: asNumber(mergedArgs.inputTokens),
+          outputTokens: asNumber(mergedArgs.outputTokens),
+          cachedTokens: asNumber(mergedArgs.cachedTokens),
+          costUsd: asNumber(mergedArgs.costUsd),
+          model,
         });
       }
     }
@@ -1156,6 +1279,13 @@ export function detectTraceFormat(raw: string): TraceFormat {
         }
         if ("ph" in parsed[0] && "ts" in parsed[0]) {
           return "chrome-trace";
+        }
+        const recs = parsed.filter(isRecord);
+        if (isClaudeCodeRecords(recs)) {
+          return "claude-code";
+        }
+        if (isCodexOrOpenCodeRecords(recs)) {
+          return "codex";
         }
         return "jsonl";
       }

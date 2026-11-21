@@ -11,7 +11,7 @@ export function escapeHtml(text: string): string {
 }
 
 export function safeJsonForScript(data: unknown): string {
-  return JSON.stringify(data)
+  return (JSON.stringify(data) ?? "null")
     .replace(/</g, "\\u003c")
     .replace(/>/g, "\\u003e")
     .replace(/&/g, "\\u0026")
@@ -675,7 +675,8 @@ export function exportHtml(run: AgentRun, report: AutopsyReport): string {
     const span = state.viewEndMs - state.viewStartMs;
     const anchor = state.viewStartMs + span * ratio;
     const maxWall = Math.max(1, RUN.wallMs || 1);
-    const nextSpan = Math.max(10, Math.min(maxWall, span * factor));
+    const minWindow = Math.min(10, maxWall);
+    const nextSpan = Math.max(minWindow, Math.min(maxWall, span * factor));
     let nextStart = anchor - nextSpan * ratio;
     let nextEnd = nextStart + nextSpan;
     if (nextStart < 0) {

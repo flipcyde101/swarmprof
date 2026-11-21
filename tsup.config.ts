@@ -9,7 +9,7 @@ export default defineConfig([
     target: "node24",
     platform: "node",
     dts: true,
-    clean: true,
+    clean: false,
     sourcemap: false,
     removeNodeProtocol: false,
     splitting: false,

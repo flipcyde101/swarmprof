@@ -17,6 +17,9 @@ export function buildChromeTrace(run: AgentRun): ChromeTraceDocument {
 
   let nextTid = 1;
   for (const agentId of run.agents) {
+    if (agentTidMap.has(agentId)) {
+      continue;
+    }
     agentTidMap.set(agentId, nextTid);
     traceEvents.push({
       name: "thread_name",
@@ -27,6 +30,8 @@ export function buildChromeTrace(run: AgentRun): ChromeTraceDocument {
     });
     nextTid += 1;
   }
+
+  const baseStartMs = Number.isFinite(run.startMs) ? run.startMs : 0;
 
   for (const span of run.spans) {
     let tid = agentTidMap.get(span.agentId);
@@ -42,8 +47,10 @@ export function buildChromeTrace(run: AgentRun): ChromeTraceDocument {
       });
     }
 
-    const tsUs = Math.max(0, Math.round((span.startMs - run.startMs) * 1000));
-    const durUs = Math.max(1, Math.round(span.durationMs * 1000));
+    const rawStart = Number.isFinite(span.startMs) ? span.startMs : baseStartMs;
+    const rawDur = Number.isFinite(span.durationMs) && span.durationMs > 0 ? span.durationMs : 0;
+    const tsUs = Math.max(0, Math.round((rawStart - baseStartMs) * 1000));
+    const durUs = Math.max(1, Math.round(rawDur * 1000));
 
     const args: Record<string, unknown> = {
       spanId: span.id,

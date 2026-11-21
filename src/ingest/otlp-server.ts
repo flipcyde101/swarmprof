@@ -1,5 +1,7 @@
+import { mkdirSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
+import { dirname, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { analyzeRun } from "../analyze/autopsy.js";
 import type { AgentRun, Span } from "../types.js";
@@ -20,6 +22,7 @@ export interface OtlpReceiver {
   readonly host: typeof OTLP_DEFAULT_HOST;
   readonly port: number;
   readonly storage: "memory" | "sqlite";
+  getSpanCount(): number;
   getSpans(): Span[];
   getRun(): AgentRun;
   close(): Promise<void>;
@@ -32,25 +35,47 @@ class PayloadTooLargeError extends Error {
   }
 }
 
-function sendJson(res: ServerResponse, statusCode: number, body: unknown): void {
-  if (res.writableEnded) {
+class RequestAbortedError extends Error {
+  constructor() {
+    super("Client disconnected before completing request body");
+    this.name = "RequestAbortedError";
+  }
+}
+
+function sendJson(
+  res: ServerResponse,
+  statusCode: number,
+  body: unknown,
+  closeConnection = false,
+): void {
+  if (res.writableEnded || res.destroyed || res.headersSent) {
     return;
   }
   const payload = JSON.stringify(body);
-  res.writeHead(statusCode, {
+  const headers: Record<string, string | number> = {
     "Content-Type": "application/json; charset=utf-8",
     "Content-Length": Buffer.byteLength(payload),
-  });
-  res.end(payload);
+  };
+  if (closeConnection) {
+    headers.Connection = "close";
+  }
+  res.writeHead(statusCode, headers);
+  if (closeConnection) {
+    res.end(payload, () => {
+      res.socket?.destroy();
+    });
+  } else {
+    res.end(payload);
+  }
 }
 
 function readBoundedBody(req: IncomingMessage, maxBytes: number): Promise<string> {
-  return new Promise((resolve, reject) => {
+  return new Promise((resolveBody, reject) => {
     const contentLengthHeader = req.headers["content-length"];
     if (contentLengthHeader) {
       const declared = Number(contentLengthHeader);
       if (Number.isFinite(declared) && declared > maxBytes) {
-        req.resume();
+        req.pause();
         reject(new PayloadTooLargeError(maxBytes));
         return;
       }
@@ -60,15 +85,24 @@ function readBoundedBody(req: IncomingMessage, maxBytes: number): Promise<string
     let totalBytes = 0;
     let settled = false;
 
+    const cleanup = () => {
+      req.off("data", onData);
+      req.off("end", onEnd);
+      req.off("error", onError);
+      req.off("close", onClose);
+    };
+
     const fail = (err: Error) => {
       if (settled) {
         return;
       }
       settled = true;
+      cleanup();
+      chunks.length = 0;
       reject(err);
     };
 
-    req.on("data", (chunk: Buffer | string) => {
+    const onData = (chunk: Buffer | string) => {
       if (settled) {
         return;
       }
@@ -80,40 +114,65 @@ function readBoundedBody(req: IncomingMessage, maxBytes: number): Promise<string
         return;
       }
       chunks.push(buf);
-    });
+    };
 
-    req.on("end", () => {
+    const onEnd = () => {
       if (settled) {
         return;
       }
       settled = true;
-      resolve(Buffer.concat(chunks).toString("utf8"));
-    });
+      cleanup();
+      resolveBody(Buffer.concat(chunks).toString("utf8"));
+    };
 
-    req.on("error", (err) => {
+    const onError = (err: Error) => {
       fail(err instanceof Error ? err : new Error(String(err)));
-    });
+    };
+
+    const onClose = () => {
+      if (!settled && !req.complete) {
+        fail(new RequestAbortedError());
+      }
+    };
+
+    req.on("data", onData);
+    req.on("end", onEnd);
+    req.on("error", onError);
+    req.once("close", onClose);
   });
 }
 
 function initSqliteStore(sqlitePath: string): DatabaseSync {
+  if (sqlitePath !== ":memory:") {
+    mkdirSync(dirname(resolve(sqlitePath)), { recursive: true });
+  }
   const db = new DatabaseSync(sqlitePath);
-  db.exec("PRAGMA journal_mode = WAL;");
-  db.exec("PRAGMA synchronous = NORMAL;");
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS spans (
-      seq INTEGER PRIMARY KEY AUTOINCREMENT,
-      id TEXT NOT NULL,
-      trace_id TEXT NOT NULL,
-      agent_id TEXT NOT NULL,
-      start_ms REAL NOT NULL,
-      end_ms REAL NOT NULL,
-      payload_json TEXT NOT NULL
-    );
-    CREATE INDEX IF NOT EXISTS idx_spans_trace_id ON spans(trace_id);
-    CREATE INDEX IF NOT EXISTS idx_spans_start_ms ON spans(start_ms);
-  `);
-  return db;
+  try {
+    db.exec("PRAGMA busy_timeout = 5000;");
+    db.exec("PRAGMA journal_mode = WAL;");
+    db.exec("PRAGMA synchronous = NORMAL;");
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS spans (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        id TEXT NOT NULL,
+        trace_id TEXT NOT NULL,
+        agent_id TEXT NOT NULL,
+        start_ms REAL NOT NULL,
+        end_ms REAL NOT NULL,
+        payload_json TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_spans_trace_id ON spans(trace_id);
+      CREATE INDEX IF NOT EXISTS idx_spans_start_ms ON spans(start_ms);
+    `);
+    return db;
+  } catch (err) {
+    try {
+      db.close();
+    } catch {
+      // ignore close failure
+    }
+    throw err;
+  }
 }
 
 export async function startOtlpServer(
@@ -123,6 +182,7 @@ export async function startOtlpServer(
   const maxBodyBytes = options.maxBodyBytes ?? OTLP_MAX_BODY_BYTES;
   const memorySpans: Span[] = [];
   let db: DatabaseSync | undefined;
+  let closed = false;
 
   if (options.sqlitePath) {
     db = initSqliteStore(options.sqlitePath);
@@ -136,10 +196,16 @@ export async function startOtlpServer(
   const selectAllStmt = db
     ? db.prepare("SELECT payload_json FROM spans ORDER BY start_ms ASC, seq ASC")
     : undefined;
+  const countStmt = db
+    ? db.prepare("SELECT COUNT(*) AS cnt FROM spans")
+    : undefined;
 
   const storeSpans = (spans: Span[]): void => {
+    if (closed) {
+      return;
+    }
     if (insertStmt && db) {
-      db.exec("BEGIN");
+      db.exec("BEGIN IMMEDIATE");
       try {
         for (const span of spans) {
           insertStmt.run(
@@ -153,7 +219,11 @@ export async function startOtlpServer(
         }
         db.exec("COMMIT");
       } catch (err) {
-        db.exec("ROLLBACK");
+        try {
+          db.exec("ROLLBACK");
+        } catch {
+          // ignore if SQLite already rolled back
+        }
         throw err;
       }
     } else {
@@ -162,8 +232,16 @@ export async function startOtlpServer(
     options.onSpans?.(spans);
   };
 
+  const getSpanCount = (): number => {
+    if (countStmt && !closed) {
+      const row = countStmt.get() as { cnt?: number } | undefined;
+      return typeof row?.cnt === "number" ? row.cnt : 0;
+    }
+    return memorySpans.length;
+  };
+
   const getSpans = (): Span[] => {
-    if (selectAllStmt) {
+    if (selectAllStmt && !closed) {
       const rows = selectAllStmt.all() as Array<{ payload_json: string }>;
       return rows.map((row) => JSON.parse(row.payload_json) as Span);
     }
@@ -174,8 +252,17 @@ export async function startOtlpServer(
     const spans = getSpans().sort(
       (a, b) => a.startMs - b.startMs || a.endMs - b.endMs || a.id.localeCompare(b.id),
     );
-    const startMs = spans.length > 0 ? Math.min(...spans.map((s) => s.startMs)) : 0;
-    const endMs = spans.length > 0 ? Math.max(...spans.map((s) => s.endMs)) : 0;
+    let startMs = 0;
+    let endMs = 0;
+    if (spans.length > 0) {
+      startMs = spans[0]!.startMs;
+      endMs = spans[0]!.endMs;
+      for (let i = 1; i < spans.length; i++) {
+        const s = spans[i]!;
+        if (s.startMs < startMs) startMs = s.startMs;
+        if (s.endMs > endMs) endMs = s.endMs;
+      }
+    }
     const agents = Array.from(new Set(spans.map((s) => s.agentId)));
     const traceId = spans[0]?.traceId ?? "otlp-live";
     return {
@@ -202,7 +289,7 @@ export async function startOtlpServer(
             ok: true,
             host: OTLP_DEFAULT_HOST,
             port: address?.port ?? port,
-            spanCount: getSpans().length,
+            spanCount: getSpanCount(),
             storage: db ? "sqlite" : "memory",
           });
           return;
@@ -215,11 +302,29 @@ export async function startOtlpServer(
         }
 
         if (method === "POST" && urlPath === "/v1/traces") {
+          const contentEncoding = String(req.headers["content-encoding"] ?? "").trim().toLowerCase();
+          if (contentEncoding && contentEncoding !== "identity") {
+            sendJson(
+              res,
+              415,
+              {
+                error: `Unsupported Content-Encoding "${contentEncoding}". Configure your exporter with OTEL_EXPORTER_OTLP_COMPRESSION=none (uncompressed application/json).`,
+              },
+              true,
+            );
+            return;
+          }
+
           const contentType = String(req.headers["content-type"] ?? "").toLowerCase();
           if (contentType.includes("application/x-protobuf")) {
-            sendJson(res, 415, {
-              error: "Unsupported Media Type: swarmprof OTLP receiver accepts application/json (OTLP/HTTP JSON).",
-            });
+            sendJson(
+              res,
+              415,
+              {
+                error: "Unsupported Media Type: swarmprof OTLP receiver accepts application/json (OTLP/HTTP JSON).",
+              },
+              true,
+            );
             return;
           }
 
@@ -228,10 +333,18 @@ export async function startOtlpServer(
             rawBody = await readBoundedBody(req, maxBodyBytes);
           } catch (err) {
             if (err instanceof PayloadTooLargeError) {
-              sendJson(res, 413, { error: err.message });
+              sendJson(res, 413, { error: err.message }, true);
+              return;
+            }
+            if (err instanceof RequestAbortedError) {
               return;
             }
             throw err;
+          }
+
+          if (closed) {
+            sendJson(res, 503, { error: "OTLP receiver is shutting down." }, true);
+            return;
           }
 
           if (!rawBody.trim()) {
@@ -279,21 +392,33 @@ export async function startOtlpServer(
     })();
   });
 
-  await new Promise<void>((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(port, OTLP_DEFAULT_HOST, () => {
-      server.off("error", reject);
-      resolve();
+  try {
+    await new Promise<void>((resolveListen, reject) => {
+      server.once("error", reject);
+      server.listen(port, OTLP_DEFAULT_HOST, () => {
+        server.off("error", reject);
+        resolveListen();
+      });
     });
-  });
+  } catch (err) {
+    closed = true;
+    if (db) {
+      try {
+        db.close();
+      } catch {
+        // ignore close failure
+      }
+    }
+    throw err;
+  }
 
   const actualPort = (server.address() as AddressInfo).port;
-  let closed = false;
 
   return {
     host: OTLP_DEFAULT_HOST,
     port: actualPort,
     storage: db ? "sqlite" : "memory",
+    getSpanCount,
     getSpans,
     getRun,
     async close(): Promise<void> {
@@ -301,18 +426,25 @@ export async function startOtlpServer(
         return;
       }
       closed = true;
-      await new Promise<void>((resolve, reject) => {
-        server.close((err) => {
-          if (err) {
-            reject(err);
-          } else {
-            resolve();
-          }
+      try {
+        await new Promise<void>((resolveClose, reject) => {
+          server.close((err) => {
+            if (err) {
+              reject(err);
+            } else {
+              resolveClose();
+            }
+          });
+          server.closeAllConnections?.();
         });
-        server.closeAllConnections?.();
-      });
-      if (db) {
-        db.close();
+      } finally {
+        if (db) {
+          try {
+            db.close();
+          } catch {
+            // ignore close failure
+          }
+        }
       }
     },
   };

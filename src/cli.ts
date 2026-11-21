@@ -17,8 +17,19 @@ const VALID_FORMATS = new Set<TraceFormat>([
   "codex",
   "chrome-trace",
   "jsonl",
-  "demo",
 ]);
+
+const VALUE_FLAGS = new Set([
+  "--out",
+  "-o",
+  "--chrome-trace",
+  "--format",
+  "--port",
+  "-p",
+  "--sqlite",
+]);
+
+const STRICT_UINT_RE = /^\d+$/;
 
 function printHelp(): void {
   const help = [
@@ -149,7 +160,25 @@ interface ParsedArgs {
   sqlitePath?: string;
 }
 
-function parseArgs(argv: string[]): ParsedArgs {
+function expandEqualsFlags(argv: string[]): string[] {
+  const out: string[] = [];
+  for (const arg of argv) {
+    if (arg.startsWith("--") && arg.includes("=")) {
+      const idx = arg.indexOf("=");
+      const flag = arg.slice(0, idx);
+      const val = arg.slice(idx + 1);
+      if (VALUE_FLAGS.has(flag)) {
+        out.push(flag, val);
+        continue;
+      }
+    }
+    out.push(arg);
+  }
+  return out;
+}
+
+function parseArgs(rawArgv: string[]): ParsedArgs {
+  const argv = expandEqualsFlags(rawArgv);
   if (argv.length === 0) {
     return { command: "help", json: false, port: OTLP_DEFAULT_PORT };
   }
@@ -163,9 +192,16 @@ function parseArgs(argv: string[]): ParsedArgs {
   let port = OTLP_DEFAULT_PORT;
   let sqlitePath: string | undefined;
 
+  const setCommand = (next: ParsedArgs["command"]) => {
+    if (command && command !== next) {
+      throw new Error(`Conflicting commands: "${command}" and "${next}"`);
+    }
+    command = next;
+  };
+
   const takeValue = (idx: number, flag: string): string => {
     const val = argv[idx + 1];
-    if (!val || val.startsWith("-")) {
+    if (!val || !val.trim() || val.startsWith("-")) {
       throw new Error(`Missing value for ${flag}`);
     }
     return val;
@@ -180,15 +216,15 @@ function parseArgs(argv: string[]): ParsedArgs {
       return { command: "version", json: false, port: OTLP_DEFAULT_PORT };
     }
     if (arg === "--demo" || (arg === "demo" && !command)) {
-      command = "demo";
+      setCommand("demo");
       continue;
     }
     if (arg === "analyze" && !command) {
-      command = "analyze";
+      setCommand("analyze");
       continue;
     }
     if (arg === "receive" && !command) {
-      command = "receive";
+      setCommand("receive");
       continue;
     }
     if (arg === "--json") {
@@ -218,8 +254,11 @@ function parseArgs(argv: string[]): ParsedArgs {
     }
     if (arg === "--port" || arg === "-p") {
       const val = takeValue(i, arg);
+      if (!STRICT_UINT_RE.test(val)) {
+        throw new Error(`Invalid port number: ${val}`);
+      }
       const parsedPort = Number(val);
-      if (!Number.isInteger(parsedPort) || parsedPort < 0 || parsedPort > 65535) {
+      if (!Number.isSafeInteger(parsedPort) || parsedPort < 0 || parsedPort > 65535) {
         throw new Error(`Invalid port number: ${val}`);
       }
       port = parsedPort;
@@ -261,12 +300,14 @@ function parseArgs(argv: string[]): ParsedArgs {
 }
 
 async function runReceiveCommand(opts: ParsedArgs): Promise<void> {
+  let receivedTotal = 0;
   const receiver = await startOtlpServer({
     port: opts.port,
     sqlitePath: opts.sqlitePath,
     onSpans: (spans) => {
+      receivedTotal += spans.length;
       process.stderr.write(
-        `[swarmprof] accepted ${spans.length} span(s) (total: ${receiver.getSpans().length})\n`,
+        `[swarmprof] accepted ${spans.length} span(s) (total: ${receivedTotal})\n`,
       );
     },
   });
@@ -354,13 +395,15 @@ export async function runCli(argv: string[]): Promise<number> {
 }
 
 function isDirectExecution(): boolean {
-  if (!process.argv[1]) {
+  const entry = process.argv[1];
+  if (!entry) {
     return false;
   }
+  const normalize = (p: string) => (process.platform === "win32" ? p.toLowerCase() : p);
   try {
-    return realpathSync(fileURLToPath(import.meta.url)) === realpathSync(process.argv[1]);
+    return normalize(realpathSync.native(fileURLToPath(import.meta.url))) === normalize(realpathSync.native(resolve(entry)));
   } catch {
-    return process.argv[1].endsWith("cli.js") || process.argv[1].endsWith("cli.ts");
+    return normalize(fileURLToPath(import.meta.url)) === normalize(resolve(entry));
   }
 }
 

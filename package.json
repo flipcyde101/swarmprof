@@ -29,7 +29,7 @@
     "node": ">=24.0.0"
   },
   "bin": {
-    "swarmprof": "dist/cli.js"
+    "swarmprof": "./dist/cli.js"
   },
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
@@ -45,7 +45,7 @@
     "README.md"
   ],
   "scripts": {
-    "build": "tsup",
+    "build": "node -e \"import('node:fs').then(fs => fs.rmSync('dist', { recursive: true, force: true }))\" && tsup",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "prepublishOnly": "npm run typecheck && npm run build && npm test"

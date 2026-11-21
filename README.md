@@ -9,6 +9,12 @@ Zero-dependency multi-agent coding swarm profiler, interactive concurrency flame
 - **Identical Failure Retry Loops (`RETRY_LOOP`)**: Catches agents burning wall time and tokens on repeated identical errors (for example, 5x identical `tsc --noEmit` failures).
 - **Parallel Underutilization (`IDLE_WAIT`)**: Computes multi-lane average/peak concurrency and parallel efficiency so straggler wait times stand out immediately.
 
+## 15-second demo
+
+[![Swarmprof shows four agent lanes and highlights wasted work](./docs/media/swarmprof-poster.png)](./docs/media/swarmprof-demo.mp4)
+
+[Open the demo video (MP4)](./docs/media/swarmprof-demo.mp4)
+
 ## Quickstart
 
 Requires **Node.js >= 24.0.0** (uses Node built-ins including `node:http` and `node:sqlite`, with zero runtime npm dependencies).

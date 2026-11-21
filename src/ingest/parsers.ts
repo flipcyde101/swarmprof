@@ -1,0 +1,1245 @@
+import { readFileSync } from "node:fs";
+import type {
+  AgentRun,
+  AttributeValue,
+  Span,
+  SpanKind,
+  SpanStatus,
+  TraceFormat,
+} from "../types.js";
+
+export const PARSER_VERSIONS = {
+  otlp: "otlp-genai/v1",
+  "claude-code": "claude-code/v1",
+  codex: "codex-opencode/v1",
+  "chrome-trace": "chrome-trace/v1",
+  jsonl: "generic-jsonl/v1",
+  demo: "demo/v1",
+} as const;
+
+type UnknownRecord = Record<string, unknown>;
+
+function isRecord(value: unknown): value is UnknownRecord {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function asString(value: unknown): string | undefined {
+  if (typeof value === "string" && value.length > 0) {
+    return value;
+  }
+  return undefined;
+}
+
+function asNumber(value: unknown): number | undefined {
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return value;
+  }
+  if (typeof value === "string" && value.trim().length > 0) {
+    const parsed = Number(value);
+    if (Number.isFinite(parsed)) {
+      return parsed;
+    }
+  }
+  return undefined;
+}
+
+export function normalizeFilePath(raw: string | undefined): string | undefined {
+  if (!raw) {
+    return undefined;
+  }
+  let normalized = raw.trim().replace(/\\/g, "/");
+  normalized = normalized.replace(/^\.\//, "");
+  normalized = normalized.replace(/\/+/g, "/");
+  return normalized.length > 0 ? normalized : undefined;
+}
+
+function parseTimestampMs(value: unknown): number | undefined {
+  if (typeof value === "number" && Number.isFinite(value)) {
+    if (value > 1e15) {
+      return Math.round(value / 1e6);
+    }
+    if (value > 1e12) {
+      return value;
+    }
+    if (value > 1e9 && value < 1e11) {
+      return value * 1000;
+    }
+    return value;
+  }
+  if (typeof value === "string" && value.trim().length > 0) {
+    const trimmed = value.trim();
+    if (/^\d+$/.test(trimmed)) {
+      try {
+        const big = BigInt(trimmed);
+        if (big > 1_000_000_000_000_000n) {
+          return Number(big / 1_000n) / 1000;
+        }
+        return Number(big);
+      } catch {
+        return undefined;
+      }
+    }
+    const parsedDate = Date.parse(trimmed);
+    if (Number.isFinite(parsedDate)) {
+      return parsedDate;
+    }
+  }
+  return undefined;
+}
+
+function nanoToMs(value: unknown): number {
+  if (typeof value === "string" && /^\d+$/.test(value.trim())) {
+    const ns = BigInt(value.trim());
+    return Number(ns / 1_000n) / 1000;
+  }
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return value / 1_000_000;
+  }
+  return 0;
+}
+
+function inferKind(
+  toolName?: string,
+  command?: string,
+  model?: string,
+  name?: string,
+  explicitKind?: string,
+): SpanKind {
+  if (
+    explicitKind === "agent" ||
+    explicitKind === "llm" ||
+    explicitKind === "tool" ||
+    explicitKind === "command" ||
+    explicitKind === "system"
+  ) {
+    return explicitKind;
+  }
+  const lowerTool = (toolName ?? "").toLowerCase();
+  const lowerName = (name ?? "").toLowerCase();
+  if (
+    command ||
+    lowerTool === "bash" ||
+    lowerTool === "shell" ||
+    lowerTool === "run_command" ||
+    lowerTool === "command_execution" ||
+    lowerName.startsWith("bash:") ||
+    lowerName.startsWith("cmd:")
+  ) {
+    return "command";
+  }
+  if (toolName || lowerName.startsWith("tool:") || lowerName.includes("read_file")) {
+    return "tool";
+  }
+  if (
+    model ||
+    lowerName.startsWith("llm") ||
+    lowerName.includes("chat") ||
+    lowerName.includes("completion") ||
+    lowerName.includes("generate")
+  ) {
+    return "llm";
+  }
+  if (
+    lowerName.includes("agent") ||
+    lowerName.includes("subagent") ||
+    lowerName.includes("task")
+  ) {
+    return "agent";
+  }
+  return "system";
+}
+
+function tryParseJsonRecord(raw: string | undefined): UnknownRecord | undefined {
+  if (!raw || (!raw.startsWith("{") && !raw.startsWith("["))) {
+    return undefined;
+  }
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return isRecord(parsed) ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function buildRun(
+  spans: Span[],
+  sourceFormat: TraceFormat,
+  schemaVersion: string,
+  traceIdHint?: string,
+  metadata?: Record<string, AttributeValue>,
+  preferredAgents?: string[],
+): AgentRun {
+  const normalizedSpans = spans
+    .map((span, idx) => {
+      const startMs = Number.isFinite(span.startMs) ? span.startMs : 0;
+      const rawEnd = Number.isFinite(span.endMs) ? span.endMs : startMs;
+      const endMs = rawEnd >= startMs ? rawEnd : startMs;
+      const durationMs =
+        Number.isFinite(span.durationMs) && span.durationMs >= 0
+          ? span.durationMs
+          : Math.max(0, endMs - startMs);
+      return {
+        ...span,
+        id: span.id || `span-${idx + 1}`,
+        traceId: span.traceId || traceIdHint || "trace-unknown",
+        agentId: span.agentId || "main",
+        startMs,
+        endMs: Math.max(endMs, startMs + durationMs),
+        durationMs,
+        filePath: normalizeFilePath(span.filePath),
+      };
+    })
+    .sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs || a.id.localeCompare(b.id));
+
+  const startMs =
+    normalizedSpans.length > 0
+      ? Math.min(...normalizedSpans.map((s) => s.startMs))
+      : 0;
+  const endMs =
+    normalizedSpans.length > 0
+      ? Math.max(...normalizedSpans.map((s) => s.endMs))
+      : 0;
+  const seenSpanAgents = new Set(normalizedSpans.map((s) => s.agentId));
+  const orderedAgents: string[] = [];
+  if (preferredAgents) {
+    for (const agent of preferredAgents) {
+      if (seenSpanAgents.has(agent) && !orderedAgents.includes(agent)) {
+        orderedAgents.push(agent);
+      }
+    }
+  }
+  for (const agent of seenSpanAgents) {
+    if (!orderedAgents.includes(agent)) {
+      orderedAgents.push(agent);
+    }
+  }
+  const agents = orderedAgents;
+  const traceId =
+    traceIdHint ||
+    normalizedSpans.find((s) => s.traceId && s.traceId !== "trace-unknown")?.traceId ||
+    "trace-unknown";
+
+  return {
+    traceId,
+    sourceFormat,
+    schemaVersion,
+    startMs,
+    endMs,
+    wallMs: Math.max(0, endMs - startMs),
+    spans: normalizedSpans,
+    agents,
+    metadata,
+  };
+}
+
+function extractOtlpAttributes(rawAttrs: unknown): Record<string, AttributeValue> {
+  const out: Record<string, AttributeValue> = {};
+  if (!Array.isArray(rawAttrs)) {
+    return out;
+  }
+  for (const item of rawAttrs) {
+    if (!isRecord(item)) {
+      continue;
+    }
+    const key = asString(item.key);
+    if (!key) {
+      continue;
+    }
+    const val = item.value;
+    if (!isRecord(val)) {
+      continue;
+    }
+    if (typeof val.stringValue === "string") {
+      out[key] = val.stringValue;
+    } else if (typeof val.intValue === "number" || typeof val.intValue === "string") {
+      const num = asNumber(val.intValue);
+      if (num !== undefined) {
+        out[key] = num;
+      }
+    } else if (typeof val.doubleValue === "number") {
+      out[key] = val.doubleValue;
+    } else if (typeof val.boolValue === "boolean") {
+      out[key] = val.boolValue;
+    }
+  }
+  return out;
+}
+
+export function extractOtlpSpans(payload: unknown): Span[] {
+  const payloads = Array.isArray(payload) ? payload : [payload];
+  const spans: Span[] = [];
+
+  for (const entry of payloads) {
+    if (!isRecord(entry) || !Array.isArray(entry.resourceSpans)) {
+      continue;
+    }
+    for (const resourceSpan of entry.resourceSpans) {
+      if (!isRecord(resourceSpan)) {
+        continue;
+      }
+      const resource = isRecord(resourceSpan.resource) ? resourceSpan.resource : undefined;
+      const resourceAttrs = extractOtlpAttributes(resource?.attributes);
+      const defaultAgent =
+        asString(resourceAttrs["gen_ai.agent.name"]) ??
+        asString(resourceAttrs["gen_ai.agent.id"]) ??
+        asString(resourceAttrs["swarm.agent"]) ??
+        asString(resourceAttrs["service.name"]) ??
+        "main";
+
+      const scopeSpansRaw = Array.isArray(resourceSpan.scopeSpans)
+        ? resourceSpan.scopeSpans
+        : Array.isArray(resourceSpan.instrumentationLibrarySpans)
+          ? resourceSpan.instrumentationLibrarySpans
+          : [];
+
+      for (const scopeSpan of scopeSpansRaw) {
+        if (!isRecord(scopeSpan) || !Array.isArray(scopeSpan.spans)) {
+          continue;
+        }
+        for (const rawSpan of scopeSpan.spans) {
+          if (!isRecord(rawSpan)) {
+            continue;
+          }
+          const spanAttrs = {
+            ...resourceAttrs,
+            ...extractOtlpAttributes(rawSpan.attributes),
+          };
+
+          const startMs = nanoToMs(rawSpan.startTimeUnixNano);
+          const endMs = nanoToMs(rawSpan.endTimeUnixNano);
+          const durationMs = Math.max(0, endMs - startMs);
+
+          const agentId =
+            asString(spanAttrs["gen_ai.agent.name"]) ??
+            asString(spanAttrs["gen_ai.agent.id"]) ??
+            asString(spanAttrs["swarm.agent"]) ??
+            defaultAgent;
+
+          const toolName =
+            asString(spanAttrs["gen_ai.tool.name"]) ??
+            asString(spanAttrs["tool.name"]);
+
+          const rawToolArgs =
+            asString(spanAttrs["gen_ai.tool.arguments"]) ??
+            asString(spanAttrs["tool.arguments"]);
+          const parsedToolArgs = tryParseJsonRecord(rawToolArgs);
+
+          const filePath = normalizeFilePath(
+            asString(spanAttrs["file.path"]) ??
+              asString(spanAttrs["tool.file_path"]) ??
+              asString(spanAttrs["code.filepath"]) ??
+              asString(parsedToolArgs?.file_path) ??
+              asString(parsedToolArgs?.path),
+          );
+
+          const command =
+            asString(spanAttrs["process.command_line"]) ??
+            asString(spanAttrs["tool.command"]) ??
+            asString(parsedToolArgs?.command);
+
+          const model =
+            asString(spanAttrs["gen_ai.response.model"]) ??
+            asString(spanAttrs["gen_ai.request.model"]);
+
+          const inputTokens =
+            asNumber(spanAttrs["gen_ai.usage.input_tokens"]) ??
+            asNumber(spanAttrs["gen_ai.usage.prompt_tokens"]) ??
+            asNumber(spanAttrs["swarm.tokens.input"]);
+
+          const outputTokens =
+            asNumber(spanAttrs["gen_ai.usage.output_tokens"]) ??
+            asNumber(spanAttrs["gen_ai.usage.completion_tokens"]) ??
+            asNumber(spanAttrs["swarm.tokens.output"]);
+
+          const cachedTokens =
+            asNumber(spanAttrs["gen_ai.usage.cache_read_input_tokens"]) ??
+            asNumber(spanAttrs["gen_ai.usage.cached_tokens"]);
+
+          const costUsd =
+            asNumber(spanAttrs["gen_ai.usage.cost_usd"]) ??
+            asNumber(spanAttrs["swarm.cost_usd"]);
+
+          const statusObj = isRecord(rawSpan.status) ? rawSpan.status : undefined;
+          const statusCode = statusObj?.code;
+          const isError =
+            statusCode === 2 ||
+            statusCode === "STATUS_CODE_ERROR" ||
+            statusCode === "ERROR" ||
+            spanAttrs["error.type"] !== undefined ||
+            spanAttrs["error.message"] !== undefined;
+
+          const status: SpanStatus = isError ? "error" : "ok";
+          const errorMessage = isError
+            ? asString(statusObj?.message) ??
+              asString(spanAttrs["error.message"]) ??
+              asString(spanAttrs["exception.message"]) ??
+              asString(spanAttrs["error.type"]) ??
+              "OTLP span error"
+            : undefined;
+
+          const name = asString(rawSpan.name) ?? toolName ?? "otlp.span";
+          const opName = asString(spanAttrs["gen_ai.operation.name"]);
+          const explicitKind = asString(spanAttrs["swarm.kind"]);
+          let kind = inferKind(toolName, command, model, name, explicitKind);
+          if (opName === "execute_tool") {
+            kind = command ? "command" : "tool";
+          } else if (opName === "chat" || opName === "text_completion") {
+            kind = "llm";
+          } else if (opName === "invoke_agent") {
+            kind = "agent";
+          }
+
+          spans.push({
+            id: asString(rawSpan.spanId) ?? `otlp-${spans.length + 1}`,
+            traceId: asString(rawSpan.traceId) ?? "otlp-trace",
+            parentId: asString(rawSpan.parentSpanId),
+            agentId,
+            name,
+            kind,
+            startMs,
+            endMs,
+            durationMs,
+            status,
+            toolName,
+            filePath,
+            command,
+            errorMessage,
+            inputTokens,
+            outputTokens,
+            cachedTokens,
+            costUsd,
+            model,
+            attributes: spanAttrs,
+          });
+        }
+      }
+    }
+  }
+
+  return spans;
+}
+
+export function parseOtlpJson(payload: unknown): AgentRun {
+  const spans = extractOtlpSpans(payload);
+  return buildRun(spans, "otlp", PARSER_VERSIONS.otlp);
+}
+
+function estimateTokensFromContent(content: unknown): number | undefined {
+  if (typeof content === "string" && content.length > 0) {
+    return Math.max(1, Math.round(content.length / 4));
+  }
+  if (Array.isArray(content)) {
+    let chars = 0;
+    for (const part of content) {
+      if (typeof part === "string") {
+        chars += part.length;
+      } else if (isRecord(part) && typeof part.text === "string") {
+        chars += part.text.length;
+      }
+    }
+    if (chars > 0) {
+      return Math.max(1, Math.round(chars / 4));
+    }
+  }
+  return undefined;
+}
+
+function extractToolResultText(content: unknown): string | undefined {
+  if (typeof content === "string") {
+    return content;
+  }
+  if (Array.isArray(content)) {
+    const parts: string[] = [];
+    for (const item of content) {
+      if (typeof item === "string") {
+        parts.push(item);
+      } else if (isRecord(item) && typeof item.text === "string") {
+        parts.push(item.text);
+      }
+    }
+    return parts.join("\n");
+  }
+  return undefined;
+}
+
+export function parseClaudeCodeJsonl(records: UnknownRecord[]): AgentRun {
+  const spans: Span[] = [];
+  const pendingTools = new Map<
+    string,
+    {
+      id: string;
+      parentId?: string;
+      traceId: string;
+      agentId: string;
+      toolName: string;
+      filePath?: string;
+      command?: string;
+      startMs: number;
+      explicitTokens?: number;
+    }
+  >();
+
+  let sessionTraceId = "claude-session";
+  let lastTimestampByAgent = new Map<string, number>();
+  let fallbackClock = 0;
+
+  for (let i = 0; i < records.length; i++) {
+    const rec = records[i];
+    if (!rec) {
+      continue;
+    }
+    const sessionId = asString(rec.sessionId);
+    if (sessionId && sessionTraceId === "claude-session") {
+      sessionTraceId = sessionId;
+    }
+
+    const explicitAgent =
+      asString(rec.agentId) ??
+      asString(rec.subagentName) ??
+      asString(rec.agent_name);
+    const isSidechain = rec.isSidechain === true;
+    const agentId =
+      explicitAgent ??
+      (isSidechain
+        ? `subagent-${(sessionId ?? String(i)).slice(0, 8)}`
+        : "main");
+
+    const ts =
+      parseTimestampMs(rec.timestamp) ??
+      parseTimestampMs(rec.createdAt) ??
+      (fallbackClock += 1000);
+
+    const prevAgentTs = lastTimestampByAgent.get(agentId);
+    lastTimestampByAgent.set(agentId, ts);
+
+    const uuid = asString(rec.uuid) ?? `cc-${i + 1}`;
+    const parentUuid = asString(rec.parentUuid);
+    const message = isRecord(rec.message) ? rec.message : undefined;
+    const role = asString(message?.role) ?? asString(rec.type);
+    const content = message?.content;
+
+    if (role === "assistant" && message) {
+      const usage = isRecord(message.usage) ? message.usage : undefined;
+      const inputTokens = asNumber(usage?.input_tokens);
+      const outputTokens = asNumber(usage?.output_tokens);
+      const cachedTokens = asNumber(usage?.cache_read_input_tokens);
+      const model = asString(message.model);
+
+      const durationMs =
+        asNumber(rec.durationMs) ??
+        (prevAgentTs !== undefined && ts > prevAgentTs
+          ? Math.min(ts - prevAgentTs, 60_000)
+          : 1000);
+      const startMs = Math.max(0, ts - durationMs);
+
+      spans.push({
+        id: uuid,
+        traceId: sessionTraceId,
+        parentId: parentUuid,
+        agentId,
+        name: model ? `llm:${model}` : "llm:claude",
+        kind: "llm",
+        startMs,
+        endMs: ts,
+        durationMs,
+        status: "ok",
+        model,
+        inputTokens,
+        outputTokens,
+        cachedTokens,
+      });
+
+      if (Array.isArray(content)) {
+        for (const block of content) {
+          if (!isRecord(block) || block.type !== "tool_use") {
+            continue;
+          }
+          const toolUseId = asString(block.id) ?? `${uuid}-tool-${pendingTools.size + 1}`;
+          const toolName = asString(block.name) ?? "tool";
+          const input = isRecord(block.input) ? block.input : undefined;
+          const filePath = normalizeFilePath(
+            asString(input?.file_path) ??
+              asString(input?.path) ??
+              asString(input?.target_file),
+          );
+          const command = asString(input?.command) ?? asString(input?.cmd);
+          const explicitTokens = asNumber(input?.tokens);
+
+          pendingTools.set(toolUseId, {
+            id: toolUseId,
+            parentId: uuid,
+            traceId: sessionTraceId,
+            agentId,
+            toolName,
+            filePath,
+            command,
+            startMs: ts,
+            explicitTokens,
+          });
+        }
+      }
+    } else if ((role === "user" || rec.type === "user") && Array.isArray(content)) {
+      for (const block of content) {
+        if (!isRecord(block) || block.type !== "tool_result") {
+          continue;
+        }
+        const toolUseId = asString(block.tool_use_id);
+        if (!toolUseId) {
+          continue;
+        }
+        const pending = pendingTools.get(toolUseId);
+        if (!pending) {
+          continue;
+        }
+        pendingTools.delete(toolUseId);
+        const endMs = Math.max(pending.startMs + 1, ts);
+        const durationMs = endMs - pending.startMs;
+        const isError = block.is_error === true;
+        const resultText = extractToolResultText(block.content);
+        const resultTokens =
+          pending.explicitTokens ??
+          asNumber(block.tokens) ??
+          estimateTokensFromContent(block.content);
+        const label = pending.filePath
+          ? `${pending.toolName} ${pending.filePath}`
+          : pending.command
+            ? `${pending.toolName}: ${pending.command}`
+            : pending.toolName;
+
+        spans.push({
+          id: pending.id,
+          traceId: pending.traceId,
+          parentId: pending.parentId,
+          agentId: pending.agentId,
+          name: label,
+          kind: inferKind(pending.toolName, pending.command, undefined, label),
+          startMs: pending.startMs,
+          endMs,
+          durationMs,
+          status: isError ? "error" : "ok",
+          toolName: pending.toolName,
+          filePath: pending.filePath,
+          command: pending.command,
+          errorMessage: isError
+            ? (resultText ?? "Tool execution error").split("\n")[0]?.slice(0, 200)
+            : undefined,
+          inputTokens: resultTokens,
+        });
+      }
+    }
+  }
+
+  for (const pending of pendingTools.values()) {
+    const endMs = pending.startMs + 250;
+    const label = pending.filePath
+      ? `${pending.toolName} ${pending.filePath}`
+      : pending.command
+        ? `${pending.toolName}: ${pending.command}`
+        : pending.toolName;
+    spans.push({
+      id: pending.id,
+      traceId: pending.traceId,
+      parentId: pending.parentId,
+      agentId: pending.agentId,
+      name: label,
+      kind: inferKind(pending.toolName, pending.command, undefined, label),
+      startMs: pending.startMs,
+      endMs,
+      durationMs: 250,
+      status: "ok",
+      toolName: pending.toolName,
+      filePath: pending.filePath,
+      command: pending.command,
+      inputTokens: pending.explicitTokens,
+    });
+  }
+
+  return buildRun(spans, "claude-code", PARSER_VERSIONS["claude-code"], sessionTraceId);
+}
+
+export function parseCodexOrOpenCodeJsonl(records: UnknownRecord[]): AgentRun {
+  const spans: Span[] = [];
+  const pendingCalls = new Map<
+    string,
+    {
+      id: string;
+      agentId: string;
+      toolName: string;
+      filePath?: string;
+      command?: string;
+      startMs: number;
+      parentId?: string;
+    }
+  >();
+
+  let traceId = "codex-session";
+  let turnStartMs: number | undefined;
+  let clock = 0;
+
+  for (let i = 0; i < records.length; i++) {
+    const rec = records[i];
+    if (!rec) {
+      continue;
+    }
+    const threadId = asString(rec.thread_id) ?? asString(rec.sessionID) ?? asString(rec.session_id);
+    if (threadId && traceId === "codex-session") {
+      traceId = threadId;
+    }
+
+    const agentId =
+      asString(rec.agent_id) ??
+      asString(rec.agentId) ??
+      asString(rec.agent) ??
+      "codex";
+    const ts =
+      parseTimestampMs(rec.timestamp) ??
+      parseTimestampMs(rec.ts) ??
+      (clock += 500);
+    const type = asString(rec.type) ?? "";
+
+    // OpenCode part records
+    if (isRecord(rec.part)) {
+      const part = rec.part;
+      const partType = asString(part.type);
+      const state = isRecord(part.state) ? part.state : undefined;
+      const time = isRecord(state?.time) ? state.time : undefined;
+      const startMs = parseTimestampMs(time?.start) ?? ts;
+      const endMs = parseTimestampMs(time?.end) ?? startMs + 100;
+
+      if (partType === "tool") {
+        const toolName = asString(part.tool) ?? "tool";
+        const input = isRecord(state?.input) ? state.input : undefined;
+        const filePath = normalizeFilePath(
+          asString(input?.filePath) ??
+            asString(input?.file_path) ??
+            asString(input?.path),
+        );
+        const command = asString(input?.command);
+        const statusStr = asString(state?.status);
+        const isError = statusStr === "error" || state?.error !== undefined;
+        const tokensObj = isRecord(rec.tokens) ? rec.tokens : undefined;
+        const inputTokens =
+          asNumber(tokensObj?.input) ??
+          estimateTokensFromContent(state?.output);
+
+        spans.push({
+          id: asString(part.callID) ?? asString(part.id) ?? `oc-${i + 1}`,
+          traceId,
+          agentId,
+          name: filePath
+            ? `${toolName} ${filePath}`
+            : command
+              ? `${toolName}: ${command}`
+              : toolName,
+          kind: inferKind(toolName, command),
+          startMs,
+          endMs: Math.max(endMs, startMs),
+          durationMs: Math.max(0, endMs - startMs),
+          status: isError ? "error" : "ok",
+          toolName,
+          filePath,
+          command,
+          errorMessage: isError ? asString(state?.error) ?? "OpenCode tool error" : undefined,
+          inputTokens,
+        });
+        continue;
+      }
+    }
+
+    // Codex CLI JSONL events
+    if (type === "turn.started") {
+      turnStartMs = ts;
+      continue;
+    }
+
+    if (type === "turn.completed") {
+      const usage = isRecord(rec.usage) ? rec.usage : undefined;
+      const startMs = turnStartMs ?? Math.max(0, ts - 1000);
+      const durationMs = Math.max(1, ts - startMs);
+      spans.push({
+        id: asString(rec.id) ?? `turn-${i + 1}`,
+        traceId,
+        agentId,
+        name: asString(rec.model) ? `llm:${asString(rec.model)}` : "llm:codex-turn",
+        kind: "llm",
+        startMs,
+        endMs: ts,
+        durationMs,
+        status: "ok",
+        model: asString(rec.model),
+        inputTokens: asNumber(usage?.input_tokens),
+        outputTokens: asNumber(usage?.output_tokens),
+        cachedTokens: asNumber(usage?.cached_input_tokens),
+      });
+      turnStartMs = undefined;
+      continue;
+    }
+
+    if (type === "item.started" || type === "item.completed") {
+      const item = isRecord(rec.item) ? rec.item : undefined;
+      if (!item) {
+        continue;
+      }
+      const itemId = asString(item.id) ?? `item-${i + 1}`;
+      const itemType = asString(item.type) ?? "tool";
+
+      if (type === "item.started") {
+        pendingCalls.set(itemId, {
+          id: itemId,
+          agentId,
+          toolName: itemType,
+          command: asString(item.command),
+          filePath: normalizeFilePath(asString(item.file_path) ?? asString(item.path)),
+          startMs: ts,
+        });
+        continue;
+      }
+
+      const pending = pendingCalls.get(itemId);
+      pendingCalls.delete(itemId);
+      const startMs = pending?.startMs ?? Math.max(0, ts - (asNumber(item.duration_ms) ?? 200));
+      const endMs = Math.max(startMs, ts);
+      const command = asString(item.command) ?? pending?.command;
+      const filePath = normalizeFilePath(
+        asString(item.file_path) ?? asString(item.path) ?? pending?.filePath,
+      );
+      const exitCode = asNumber(item.exit_code);
+      const statusStr = asString(item.status);
+      const isError =
+        (exitCode !== undefined && exitCode !== 0) ||
+        statusStr === "failed" ||
+        statusStr === "error";
+      const errorMessage = isError
+        ? asString(item.stderr) ??
+          asString(item.aggregated_output) ??
+          asString(item.error) ??
+          `Command failed with exit code ${exitCode ?? 1}`
+        : undefined;
+
+      spans.push({
+        id: itemId,
+        traceId,
+        agentId,
+        name: command
+          ? `bash: ${command}`
+          : filePath
+            ? `${itemType} ${filePath}`
+            : itemType,
+        kind: inferKind(itemType, command),
+        startMs,
+        endMs,
+        durationMs: endMs - startMs,
+        status: isError ? "error" : "ok",
+        toolName: itemType,
+        command,
+        filePath,
+        errorMessage: errorMessage?.split("\n")[0]?.slice(0, 200),
+        inputTokens:
+          asNumber(item.tokens) ?? estimateTokensFromContent(item.aggregated_output),
+      });
+      continue;
+    }
+
+    if (type === "response_item" && isRecord(rec.payload)) {
+      const payload = rec.payload;
+      const payloadType = asString(payload.type);
+      if (payloadType === "function_call") {
+        const callId = asString(payload.call_id) ?? `call-${i + 1}`;
+        const toolName = asString(payload.name) ?? "tool";
+        const args = tryParseJsonRecord(asString(payload.arguments));
+        pendingCalls.set(callId, {
+          id: callId,
+          agentId,
+          toolName,
+          filePath: normalizeFilePath(asString(args?.file_path) ?? asString(args?.path)),
+          command: asString(args?.command) ?? asString(args?.cmd),
+          startMs: ts,
+        });
+      } else if (payloadType === "function_call_output") {
+        const callId = asString(payload.call_id);
+        const pending = callId ? pendingCalls.get(callId) : undefined;
+        if (callId && pending) {
+          pendingCalls.delete(callId);
+          const endMs = Math.max(pending.startMs + 1, ts);
+          const outputStr = asString(payload.output) ?? "";
+          const isError =
+            payload.is_error === true ||
+            /exit code:\s*[1-9]|error\s+TS\d+|FAIL\b/i.test(outputStr);
+          spans.push({
+            id: pending.id,
+            traceId,
+            agentId: pending.agentId,
+            name: pending.filePath
+              ? `${pending.toolName} ${pending.filePath}`
+              : pending.command
+                ? `${pending.toolName}: ${pending.command}`
+                : pending.toolName,
+            kind: inferKind(pending.toolName, pending.command),
+            startMs: pending.startMs,
+            endMs,
+            durationMs: endMs - pending.startMs,
+            status: isError ? "error" : "ok",
+            toolName: pending.toolName,
+            filePath: pending.filePath,
+            command: pending.command,
+            errorMessage: isError ? outputStr.split("\n")[0]?.slice(0, 200) : undefined,
+            inputTokens: estimateTokensFromContent(outputStr),
+          });
+        }
+      }
+    }
+  }
+
+  return buildRun(spans, "codex", PARSER_VERSIONS.codex, traceId);
+}
+
+export function parseChromeTrace(payload: unknown): AgentRun {
+  const events: unknown[] = Array.isArray(payload)
+    ? payload
+    : isRecord(payload) && Array.isArray(payload.traceEvents)
+      ? payload.traceEvents
+      : [];
+
+  const threadNames = new Map<string, string>();
+  const threadOrder: Array<{ tid: number; name: string }> = [];
+  for (const ev of events) {
+    if (!isRecord(ev) || ev.ph !== "M" || ev.name !== "thread_name") {
+      continue;
+    }
+    const key = `${String(ev.pid ?? 1)}:${String(ev.tid ?? 1)}`;
+    const args = isRecord(ev.args) ? ev.args : undefined;
+    const tName = asString(args?.name);
+    if (tName) {
+      threadNames.set(key, tName);
+      threadOrder.push({ tid: asNumber(ev.tid) ?? 0, name: tName });
+    }
+  }
+  const preferredAgents = threadOrder
+    .sort((a, b) => a.tid - b.tid)
+    .map((entry) => entry.name);
+
+  const spans: Span[] = [];
+  const openStack = new Map<string, Array<{ name: string; cat?: string; startMs: number; args?: UnknownRecord }>>();
+
+  for (let i = 0; i < events.length; i++) {
+    const ev = events[i];
+    if (!isRecord(ev)) {
+      continue;
+    }
+    const ph = asString(ev.ph);
+    if (!ph || ph === "M") {
+      continue;
+    }
+    const pid = String(ev.pid ?? 1);
+    const tid = String(ev.tid ?? 1);
+    const key = `${pid}:${tid}`;
+    const args = isRecord(ev.args) ? ev.args : undefined;
+    const agentId =
+      asString(args?.agentId) ??
+      threadNames.get(key) ??
+      `lane-${tid}`;
+
+    const tsUs = asNumber(ev.ts) ?? 0;
+    const tsMs = tsUs / 1000;
+
+    if (ph === "X") {
+      const durUs = asNumber(ev.dur) ?? 0;
+      const durMs = Math.max(0, durUs / 1000);
+      const name = asString(ev.name) ?? `event-${i + 1}`;
+      const toolName = asString(args?.toolName);
+      const filePath = normalizeFilePath(asString(args?.filePath));
+      const command = asString(args?.command);
+      const model = asString(args?.model);
+      const statusRaw = asString(args?.status);
+      const status: SpanStatus =
+        statusRaw === "error" || statusRaw === "cancelled" ? statusRaw : "ok";
+
+      spans.push({
+        id: asString(args?.spanId) ?? `ct-${i + 1}`,
+        traceId: asString(args?.traceId) ?? "chrome-trace",
+        parentId: asString(args?.parentId),
+        agentId,
+        name,
+        kind: inferKind(toolName, command, model, name, asString(args?.kind) ?? asString(ev.cat)),
+        startMs: tsMs,
+        endMs: tsMs + durMs,
+        durationMs: durMs,
+        status,
+        toolName,
+        filePath,
+        command,
+        errorMessage: asString(args?.errorMessage),
+        inputTokens: asNumber(args?.inputTokens),
+        outputTokens: asNumber(args?.outputTokens),
+        cachedTokens: asNumber(args?.cachedTokens),
+        costUsd: asNumber(args?.costUsd),
+        model,
+      });
+    } else if (ph === "B") {
+      const stack = openStack.get(key) ?? [];
+      stack.push({
+        name: asString(ev.name) ?? `event-${i + 1}`,
+        cat: asString(ev.cat),
+        startMs: tsMs,
+        args,
+      });
+      openStack.set(key, stack);
+    } else if (ph === "E") {
+      const stack = openStack.get(key);
+      const open = stack?.pop();
+      if (open) {
+        const endMs = Math.max(open.startMs, tsMs);
+        const durMs = endMs - open.startMs;
+        spans.push({
+          id: asString(open.args?.spanId) ?? `ct-${i + 1}`,
+          traceId: asString(open.args?.traceId) ?? "chrome-trace",
+          agentId,
+          name: open.name,
+          kind: inferKind(
+            asString(open.args?.toolName),
+            asString(open.args?.command),
+            asString(open.args?.model),
+            open.name,
+            open.cat,
+          ),
+          startMs: open.startMs,
+          endMs,
+          durationMs: durMs,
+          status: asString(open.args?.status) === "error" ? "error" : "ok",
+          toolName: asString(open.args?.toolName),
+          filePath: normalizeFilePath(asString(open.args?.filePath)),
+          command: asString(open.args?.command),
+          errorMessage: asString(open.args?.errorMessage),
+          inputTokens: asNumber(open.args?.inputTokens),
+          outputTokens: asNumber(open.args?.outputTokens),
+        });
+      }
+    }
+  }
+
+  const meta =
+    isRecord(payload) && isRecord(payload.metadata) ? payload.metadata : undefined;
+  return buildRun(
+    spans,
+    "chrome-trace",
+    PARSER_VERSIONS["chrome-trace"],
+    asString(meta?.traceId),
+    undefined,
+    preferredAgents,
+  );
+}
+
+function parseGenericRecord(rec: UnknownRecord, idx: number, fallbackTraceId: string): Span {
+  const startMs =
+    parseTimestampMs(rec.startMs ?? rec.start_ms ?? rec.start ?? rec.timestamp ?? rec.ts) ?? 0;
+  const durationExplicit = asNumber(rec.durationMs ?? rec.duration_ms ?? rec.duration ?? rec.dur);
+  const endExplicit = parseTimestampMs(rec.endMs ?? rec.end_ms ?? rec.end);
+  const endMs =
+    endExplicit !== undefined
+      ? Math.max(startMs, endExplicit)
+      : startMs + Math.max(0, durationExplicit ?? 0);
+  const durationMs = durationExplicit ?? Math.max(0, endMs - startMs);
+
+  const toolName = asString(rec.toolName ?? rec.tool_name ?? rec.tool);
+  const filePath = normalizeFilePath(
+    asString(rec.filePath ?? rec.file_path ?? rec.path ?? rec.file),
+  );
+  const command = asString(rec.command ?? rec.cmd);
+  const model = asString(rec.model);
+  const name =
+    asString(rec.name) ??
+    (filePath ? `${toolName ?? "read"} ${filePath}` : command ? `cmd: ${command}` : `span-${idx + 1}`);
+  const statusRaw = asString(rec.status);
+  const errorMessage = asString(rec.errorMessage ?? rec.error_message ?? rec.error);
+  const status: SpanStatus =
+    statusRaw === "error" || statusRaw === "failed" || Boolean(errorMessage)
+      ? "error"
+      : statusRaw === "cancelled"
+        ? "cancelled"
+        : "ok";
+
+  return {
+    id: asString(rec.id ?? rec.spanId ?? rec.span_id) ?? `span-${idx + 1}`,
+    traceId: asString(rec.traceId ?? rec.trace_id) ?? fallbackTraceId,
+    parentId: asString(rec.parentId ?? rec.parent_id),
+    agentId: asString(rec.agentId ?? rec.agent_id ?? rec.agent ?? rec.lane) ?? "main",
+    name,
+    kind: inferKind(toolName, command, model, name, asString(rec.kind)),
+    startMs,
+    endMs,
+    durationMs,
+    status,
+    toolName,
+    filePath,
+    command,
+    errorMessage,
+    inputTokens: asNumber(rec.inputTokens ?? rec.input_tokens),
+    outputTokens: asNumber(rec.outputTokens ?? rec.output_tokens),
+    cachedTokens: asNumber(rec.cachedTokens ?? rec.cached_tokens),
+    costUsd: asNumber(rec.costUsd ?? rec.cost_usd),
+    model,
+  };
+}
+
+export function parseGenericJsonl(records: UnknownRecord[], traceIdHint?: string): AgentRun {
+  const traceId = traceIdHint ?? "jsonl-trace";
+  const spans = records.map((rec, idx) => parseGenericRecord(rec, idx, traceId));
+  return buildRun(spans, "jsonl", PARSER_VERSIONS.jsonl, traceId);
+}
+
+function parseJsonlLines(raw: string): UnknownRecord[] {
+  const records: UnknownRecord[] = [];
+  const lines = raw.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]?.trim();
+    if (!line) {
+      continue;
+    }
+    try {
+      const parsed: unknown = JSON.parse(line);
+      if (isRecord(parsed)) {
+        records.push(parsed);
+      }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      throw new Error(`Invalid JSONL on line ${i + 1}: ${message}`);
+    }
+  }
+  return records;
+}
+
+function isClaudeCodeRecords(records: UnknownRecord[]): boolean {
+  return records.some(
+    (rec) =>
+      (rec.type === "assistant" || rec.type === "user") &&
+      isRecord(rec.message) &&
+      ("sessionId" in rec || "uuid" in rec || Array.isArray(rec.message.content)),
+  );
+}
+
+function isCodexOrOpenCodeRecords(records: UnknownRecord[]): boolean {
+  return records.some((rec) => {
+    const t = asString(rec.type);
+    return (
+      t === "turn.started" ||
+      t === "turn.completed" ||
+      t === "item.started" ||
+      t === "item.completed" ||
+      t === "response_item" ||
+      isRecord(rec.part)
+    );
+  });
+}
+
+export function detectTraceFormat(raw: string): TraceFormat {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return "jsonl";
+  }
+  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (isRecord(parsed)) {
+        if (Array.isArray(parsed.resourceSpans)) {
+          return "otlp";
+        }
+        if (Array.isArray(parsed.traceEvents)) {
+          return "chrome-trace";
+        }
+        if (Array.isArray(parsed.spans)) {
+          return "jsonl";
+        }
+      }
+      if (Array.isArray(parsed) && parsed.length > 0 && isRecord(parsed[0])) {
+        if ("resourceSpans" in parsed[0]) {
+          return "otlp";
+        }
+        if ("ph" in parsed[0] && "ts" in parsed[0]) {
+          return "chrome-trace";
+        }
+        return "jsonl";
+      }
+    } catch {
+      // Fall through to JSONL detection
+    }
+  }
+
+  const records = parseJsonlLines(trimmed);
+  if (records.some((r) => Array.isArray(r.resourceSpans))) {
+    return "otlp";
+  }
+  if (isClaudeCodeRecords(records)) {
+    return "claude-code";
+  }
+  if (isCodexOrOpenCodeRecords(records)) {
+    return "codex";
+  }
+  if (records.some((r) => "ph" in r && "ts" in r)) {
+    return "chrome-trace";
+  }
+  return "jsonl";
+}
+
+export function parseTrace(raw: string, formatHint?: TraceFormat): AgentRun {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw new Error("Trace input is empty.");
+  }
+
+  const format = formatHint ?? detectTraceFormat(trimmed);
+
+  if (format === "otlp") {
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      return parseOtlpJson(parsed);
+    } catch {
+      const records = parseJsonlLines(trimmed);
+      return parseOtlpJson(records);
+    }
+  }
+
+  if (format === "chrome-trace") {
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      return parseChromeTrace(parsed);
+    } catch {
+      const records = parseJsonlLines(trimmed);
+      return parseChromeTrace(records);
+    }
+  }
+
+  if (format === "claude-code") {
+    const records = parseJsonlLines(trimmed);
+    return parseClaudeCodeJsonl(records);
+  }
+
+  if (format === "codex") {
+    const records = parseJsonlLines(trimmed);
+    return parseCodexOrOpenCodeJsonl(records);
+  }
+
+  // Generic JSON or JSONL fallback
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (isRecord(parsed) && Array.isArray(parsed.spans)) {
+      const spanRecs = parsed.spans.filter(isRecord);
+      return parseGenericJsonl(spanRecs, asString(parsed.traceId));
+    }
+    if (Array.isArray(parsed)) {
+      return parseGenericJsonl(parsed.filter(isRecord));
+    }
+    if (isRecord(parsed)) {
+      return parseGenericJsonl([parsed]);
+    }
+  } catch {
+    // Parse as JSONL
+  }
+
+  const records = parseJsonlLines(trimmed);
+  return parseGenericJsonl(records);
+}
+
+export function parseTraceFile(filePath: string, formatHint?: TraceFormat): AgentRun {
+  const raw = readFileSync(filePath, "utf8");
+  return parseTrace(raw, formatHint);
+}

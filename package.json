@@ -1,0 +1,60 @@
+{
+  "name": "swarmprof",
+  "version": "0.1.0",
+  "description": "Zero-dependency multi-agent coding swarm profiler, concurrency flamegraph viewer, and failure autopsy CLI.",
+  "type": "module",
+  "license": "MIT",
+  "author": "flipcyde101",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/flipcyde101/swarmprof.git"
+  },
+  "homepage": "https://github.com/flipcyde101/swarmprof#readme",
+  "bugs": {
+    "url": "https://github.com/flipcyde101/swarmprof/issues"
+  },
+  "keywords": [
+    "profiler",
+    "flamegraph",
+    "opentelemetry",
+    "otlp",
+    "perfetto",
+    "ai-agents",
+    "multi-agent",
+    "swarm",
+    "claude-code",
+    "codex"
+  ],
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "bin": {
+    "swarmprof": "dist/cli.js"
+  },
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "LICENSE",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "tsup",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "prepublishOnly": "npm run typecheck && npm run build && npm test"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "tsup": "^8.5.0",
+    "typescript": "^5.8.2",
+    "vitest": "^3.1.0"
+  }
+}

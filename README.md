@@ -2,6 +2,14 @@
 
 Zero-dependency multi-agent coding swarm profiler, interactive concurrency flamegraph viewer, and failure autopsy CLI.
 
+## The problem
+
+You start four coding agents in parallel and the run takes nearly as long as one agent would, and costs several times as much. The logs are thousands of interleaved lines. Which agent held everyone up? Which files did three agents each pay to read? Who retried the same failing command five times?
+
+swarmprof reads the trace your agents already produce and answers those questions in one screen: how parallel the run really was, which agent sat on the critical path, and how many tokens went to duplicate reads and identical retries.
+
+## What it reports
+
 `swarmprof` ingests OpenTelemetry `gen_ai.*` OTLP/JSON traces, Claude Code JSONL transcripts, Codex / OpenCode JSONL logs, and Chrome Trace JSON, then automatically diagnoses why your multi-agent run was slow or expensive:
 
 - **Critical Path Bottlenecks (`CRITICAL_PATH`)**: Pinpoints which subagent or sequential span chain blocked the largest share of wall time.
@@ -9,33 +17,70 @@ Zero-dependency multi-agent coding swarm profiler, interactive concurrency flame
 - **Identical Failure Retry Loops (`RETRY_LOOP`)**: Catches agents burning wall time and tokens on repeated identical errors (for example, 5x identical `tsc --noEmit` failures).
 - **Parallel Underutilization (`IDLE_WAIT`)**: Computes multi-lane average/peak concurrency and parallel efficiency so straggler wait times stand out immediately.
 
-## 15-second demo
+## 15-second demo video
 
 [![Swarmprof shows four agent lanes and highlights wasted work](./docs/media/swarmprof-poster.png)](./docs/media/swarmprof-demo.mp4)
 
 [Open the demo video (MP4)](./docs/media/swarmprof-demo.mp4)
 
-## Quickstart
+## 30-second quick start
 
-Requires **Node.js >= 24.0.0** (uses Node built-ins including `node:http` and `node:sqlite`, with zero runtime npm dependencies).
-
-Run the built-in 4-agent coding swarm demo immediately:
+Needs **Node.js 24 or newer**. No API keys, no config, no runtime npm dependencies.
 
 ```bash
 npx swarmprof --demo --out flamegraph.html --chrome-trace trace.json
 ```
 
-Or emit machine-readable JSON for CI gates and scripts:
+This analyzes a built-in **simulated** four-agent trace and writes an interactive HTML flamegraph plus a Perfetto / Chrome Trace file. Real output from the v0.1.0 build (Windows 11, Node 24.19; three of the five findings shown, detail lines trimmed):
 
-```bash
-npx swarmprof --demo --json
+```text
+swarmprof v0.1.0 | trace=swarm-demo-oauth2-refresh | format=demo (demo/v1)
+------------------------------------------------------------------------
+Wall Time: 2m 0.0s | Spans: 39 | Errors: 5 | Agents: 4
+Concurrency: avg 1.56x | peak 3x | parallel efficiency 39.02%
+Critical Path: subagent-tester blocks 1m 40.0s (83.33% of wall time)
+Tokens: 143,970 total (128,040 in / 15,930 out / 50,200 cached) | est. $0.6381
+Wasted Tokens: 18,680 (11,000 duplicate reads + 7,680 retries)
+
+Agent Lanes:
+  - coordinator        active=16.00s    util=13.33%  spans=4    errs=0   tokens=11,650
+  - backend-dev        active=32.00s    util=26.67%  spans=7    errs=0   tokens=26,250
+  - frontend-dev       active=35.50s    util=29.58%  spans=7    errs=0   tokens=27,230
+  - subagent-tester    active=1m 43.8s  util=86.5%   spans=21   errs=5   tokens=78,840
+
+Autopsy Findings (5):
+  [CRITICAL][CRITICAL_PATH] Critical path bottleneck: subagent-tester blocks 83.33% of wall time
+  [CRITICAL][RETRY_LOOP] 5x identical failure in subagent-tester: tsc --noEmit
+  [HIGH][DUPLICATE_READ] Duplicate reads of src/schema.ts (3x across 3 agents)
+
+HTML flamegraph written to flamegraph.html
+Chrome Trace JSON written to trace.json
 ```
 
-Analyze an existing trace file (format is auto-detected):
+The demo trace is a fixture, so its token counts and cost estimate are illustrative. The analysis is the same code that runs on your own traces.
+
+Then run it on a real session (the format is auto-detected):
 
 ```bash
 npx swarmprof analyze ./session.jsonl --out flamegraph.html
 npx swarmprof analyze ./otlp-spans.json --chrome-trace perfetto.json --json
+```
+
+## Install
+
+| How | Command |
+|---|---|
+| Run without installing | `npx swarmprof --demo` |
+| Install globally | `npm install -g swarmprof` |
+| Add to a project | `npm install --save-dev swarmprof` |
+| From source | `git clone https://github.com/flipcyde101/swarmprof && cd swarmprof && npm ci && npm run build && node dist/cli.js --help` |
+
+## More ways to run it
+
+Emit machine-readable JSON for CI gates and scripts:
+
+```bash
+npx swarmprof --demo --json
 ```
 
 Start a local loopback-only OTLP/HTTP JSON receiver (`127.0.0.1:4319`):
@@ -161,6 +206,10 @@ npm run build
 npm test
 npm pack --dry-run
 ```
+
+## Changelog
+
+See [CHANGELOG.md](./CHANGELOG.md).
 
 ## License
 

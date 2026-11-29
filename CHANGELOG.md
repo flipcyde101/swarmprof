@@ -4,6 +4,9 @@ All notable changes to swarmprof are recorded here. The format follows [Keep a C
 
 ## [Unreleased]
 
+### Fixed
+- `npm test` now builds first (`pretest`), so the end-to-end tests pass on a fresh clone.
+
 ### Changed
 - README leads with the problem and a 30-second quick start with recorded output, and adds install options.
 

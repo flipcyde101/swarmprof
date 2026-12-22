@@ -362,21 +362,8 @@ function computeCriticalPath(run: AgentRun, workSpans: Span[]): CriticalPathSumm
 const READ_TOOL_PATTERN =
   /^(read|read_file|view|view_file|open_file|cat|get_file|file_read|readfile)$/i;
 const READ_NAME_PATTERN = /^(read|read_file|view|view_file|cat|open_file)\b/i;
-const WRITE_TOOL_PATTERN = /^(write|edit|patch|delete|remove|create|append)/i;
-
-function isFileReadSpan(span: Span): boolean {
-  if (!span.filePath) {
-    return false;
-  }
-  const tool = (span.toolName ?? "").trim();
-  if (tool && WRITE_TOOL_PATTERN.test(tool)) {
-    return false;
-  }
-  if (tool && READ_TOOL_PATTERN.test(tool)) {
-    return true;
-  }
-  return READ_NAME_PATTERN.test(span.name.trim());
-}
+const WRITE_TOOL_PATTERN =
+  /^(?:(?:write|edit|patch|delete|remove|create|append)(?:_?file)?|multi_?edit|apply_?patch)(?:$|[\s:])/i;
 
 function getReadTokenEstimate(span: Span): number {
   const input = safeNonNeg(span.inputTokens);
@@ -401,25 +388,55 @@ function getReadTokenEstimate(span: Span): number {
   return 0;
 }
 
+function* fileReadGroups(spans: Span[]): Generator<[string, Span[]]> {
+  const byFile = new Map<string, { reads: Map<string, Span>; writeEnds: number[] }>();
+  for (const span of spans) {
+    if (!span.filePath) continue;
+    const tool = span.toolName?.trim() ?? "";
+    const write = WRITE_TOOL_PATTERN.test(tool || span.name.trim());
+    if (write) {
+      if (span.status !== "ok" || span.attributes?.["swarm.incomplete"] === true) continue;
+    } else if (!READ_TOOL_PATTERN.test(tool) && !READ_NAME_PATTERN.test(span.name.trim())) {
+      continue;
+    }
+    const file = byFile.get(span.filePath) ?? { reads: new Map<string, Span>(), writeEnds: [] };
+    if (write) {
+      file.writeEnds.push(span.endMs);
+    } else {
+      // Replayed records can repeat a span, while distinct agents can reuse local IDs.
+      const key = JSON.stringify([span.traceId, span.agentId, span.id, span.startMs]);
+      file.reads.set(key, span);
+    }
+    byFile.set(span.filePath, file);
+  }
+
+  for (const [filePath, { reads, writeEnds }] of byFile) {
+    if (reads.size < 2) continue;
+    const sorted = [...reads.values()].sort(
+      (a, b) =>
+        a.startMs - b.startMs || a.id.localeCompare(b.id) || a.agentId.localeCompare(b.agentId),
+    );
+    writeEnds.sort((a, b) => a - b);
+    // Reads starting while a write is in flight still belong to the previous version.
+    let start = 0;
+    let end = 0;
+    for (const changedAt of writeEnds) {
+      while (end < sorted.length && sorted[end]!.startMs < changedAt) end++;
+      if (end > start) yield [filePath, sorted.slice(start, end)];
+      start = end;
+    }
+    if (start < sorted.length) yield [filePath, sorted.slice(start)];
+  }
+}
+
 function detectDuplicateReads(spans: Span[]): {
   findings: AutopsyFinding[];
   wastedDuplicateReadTokens: number;
 } {
-  const byFile = new Map<string, Span[]>();
-  for (const span of spans) {
-    if (!isFileReadSpan(span) || !span.filePath) {
-      continue;
-    }
-    const list = byFile.get(span.filePath) ?? [];
-    list.push(span);
-    byFile.set(span.filePath, list);
-  }
-
   const findings: AutopsyFinding[] = [];
   let totalWastedTokens = 0;
 
-  for (const [filePath, reads] of byFile.entries()) {
-    const sorted = [...reads].sort((a, b) => a.startMs - b.startMs || a.id.localeCompare(b.id));
+  for (const [filePath, sorted] of fileReadGroups(spans)) {
     const uniqueAgents = Array.from(new Set(sorted.map((s) => s.agentId)));
     if (uniqueAgents.length < 2 && sorted.length < 3) {
       continue;

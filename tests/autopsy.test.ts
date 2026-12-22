@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { analyzeRun } from "../src/analyze/autopsy.js";
 import { createDemoRun } from "../src/demo/fixture.js";
+import { exportChromeTraceJson } from "../src/export/chrome-trace.js";
+import { parseGenericJsonl, parseTrace } from "../src/ingest/parsers.js";
 import type { AgentRun } from "../src/types.js";
 
 describe("autopsy analyzer", () => {
@@ -198,5 +200,83 @@ describe("autopsy analyzer", () => {
     expect(retries[0]?.occurrences).toBe(6);
     expect(retries[0]?.wastedTokens).toBe(5500);
     expect(report.tokens.wastedRetryTokens).toBe(5500);
+  });
+});
+
+describe("duplicate reads between successful file changes", () => {
+  const read = (id: string, startMs: number, agent = "A", inputTokens = 100) => ({
+    id, startMs, durationMs: 10, agent, tool: "Read", file: "src/a.ts", inputTokens,
+  });
+  const edit = { id: "edit", startMs: 10, durationMs: 10, tool: "Edit", file: "./src/a.ts" };
+
+  function duplicates(run: AgentRun) {
+    const report = analyzeRun(run);
+    return {
+      findings: report.findings.filter((f) => f.kind === "DUPLICATE_READ"),
+      wasted: report.tokens.wastedDuplicateReadTokens,
+    };
+  }
+
+  it("keeps the three-read threshold per version for a single agent", () => {
+    const reads = [read("first", 0), read("review", 20), read("last", 30)];
+    expect(duplicates(parseGenericJsonl(reads))).toMatchObject({
+      findings: [{ occurrences: 3, agentIds: ["A"], impactMs: 20 }], wasted: 200,
+    });
+    expect(duplicates(parseGenericJsonl([...reads, edit]))).toEqual({ findings: [], wasted: 0 });
+  });
+
+  it("does not merge distinct reads when agents reuse a local span ID", () => {
+    const first = read("local", 0);
+    const run = parseGenericJsonl([first, first, read("local", 0, "B")]);
+    expect(duplicates(run)).toMatchObject({
+      findings: [{ occurrences: 2, agentIds: ["A", "B"] }], wasted: 100,
+    });
+  });
+
+  it.each([
+    { status: "failed" }, { status: "cancelled" }, { status: "pending" },
+    { file: "src/b.ts" }, { tool: "editor_info" },
+  ])("preserves cross-agent duplicates for an unrelated or unsuccessful event %j", (change) => {
+    const run = parseGenericJsonl([read("first", 0), { ...edit, ...change }, read("review", 20, "B")]);
+    expect(duplicates(run)).toMatchObject({
+      findings: [{ spanIds: ["first", "review"], severity: "low", wastedTokens: 100 }], wasted: 100,
+    });
+  });
+
+  it("splits out-of-order reads at write completion and charges each redundant read once", () => {
+    const second = read("second", 15, "B", 1500);
+    const run = parseGenericJsonl([
+      read("first", 0), { ...edit, tool: "write_file" }, second, second,
+      read("review", 20, "B", 9000), read("last", 30, "C", 5000),
+    ]);
+    run.spans.reverse();
+    expect(duplicates(run)).toMatchObject({
+      findings: [
+        { spanIds: ["review", "last"], agentIds: ["B", "C"], severity: "high", wastedTokens: 5000, impactMs: 10 },
+        { spanIds: ["first", "second"], agentIds: ["A", "B"], severity: "medium", wastedTokens: 1500, impactMs: 10 },
+      ],
+      wasted: 6500,
+    });
+  });
+
+  it.each(["ok", "error", "pending"])("uses the Claude Code Edit result (%s) before review", (result) => {
+    const call = (id: string, name: string, timestamp: number, agentId: string) => ({
+      type: "assistant", timestamp, agentId,
+      message: { content: [{ type: "tool_use", id, name, input: { file_path: "src/a.ts", tokens: 100 } }] },
+    });
+    const done = (id: string, timestamp: number, isError = false) => ({
+      type: "user", timestamp,
+      message: { content: [{ type: "tool_result", tool_use_id: id, is_error: isError }] },
+    });
+    const records = [
+      call("first", "Read", 1000, "A"), done("first", 2000),
+      call("edit", "Edit", 2000, "A"),
+      ...(result === "pending" ? [] : [done("edit", 3000, result === "error")]),
+      call("review", "Read", 3000, "B"), done("review", 4000),
+    ];
+    const run = parseTrace(records.map((r) => JSON.stringify(r)).join("\n"));
+    expect(run.sourceFormat).toBe("claude-code");
+    expect(duplicates(run).wasted).toBe(result === "ok" ? 0 : 100);
+    expect(duplicates(parseTrace(exportChromeTraceJson(run)))).toEqual(duplicates(run));
   });
 });

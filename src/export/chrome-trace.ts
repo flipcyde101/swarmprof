@@ -63,6 +63,7 @@ export function buildChromeTrace(run: AgentRun): ChromeTraceDocument {
     if (span.parentId !== undefined) args.parentId = span.parentId;
     if (span.toolName !== undefined) args.toolName = span.toolName;
     if (span.filePath !== undefined) args.filePath = span.filePath;
+    if (span.attributes?.["swarm.incomplete"] === true) args["swarm.incomplete"] = true;
     if (span.command !== undefined) args.command = span.command;
     if (span.errorMessage !== undefined) args.errorMessage = span.errorMessage;
     if (span.model !== undefined) args.model = span.model;

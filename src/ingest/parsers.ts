@@ -24,6 +24,20 @@ function isRecord(value: unknown): value is UnknownRecord {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function spanOutcome(status: unknown, attrs?: unknown): Pick<Span, "status" | "attributes"> {
+  if (status === "error" || status === "failed") return { status: "error" };
+  if (status === "cancelled") return { status: "cancelled" };
+  // An estimated end keeps an unfinished tool visible but cannot confirm a file change.
+  if (
+    status === "pending" ||
+    status === "running" ||
+    (isRecord(attrs) && attrs["swarm.incomplete"] === true)
+  ) {
+    return { status: "ok", attributes: { "swarm.incomplete": true } };
+  }
+  return { status: "ok" };
+}
+
 function asString(value: unknown): string | undefined {
   if (typeof value === "string" && value.length > 0) {
     return value;
@@ -717,7 +731,7 @@ export function parseClaudeCodeJsonl(records: UnknownRecord[]): AgentRun {
       startMs: pending.startMs,
       endMs,
       durationMs: 250,
-      status: "ok",
+      ...spanOutcome("pending"),
       toolName: pending.toolName,
       filePath: pending.filePath,
       command: pending.command,
@@ -795,8 +809,7 @@ export function parseCodexOrOpenCodeJsonl(records: UnknownRecord[]): AgentRun {
             asString(input?.path),
         );
         const command = asString(input?.command);
-        const statusStr = asString(state?.status);
-        const isError = statusStr === "error" || state?.error !== undefined;
+        const outcome = spanOutcome(state?.error !== undefined ? "error" : state?.status);
         const tokensObj = isRecord(rec.tokens) ? rec.tokens : undefined;
         const inputTokens =
           asNumber(tokensObj?.input) ??
@@ -815,11 +828,13 @@ export function parseCodexOrOpenCodeJsonl(records: UnknownRecord[]): AgentRun {
           startMs,
           endMs: Math.max(endMs, startMs),
           durationMs: Math.max(0, endMs - startMs),
-          status: isError ? "error" : "ok",
+          ...outcome,
           toolName,
           filePath,
           command,
-          errorMessage: isError ? asString(state?.error) ?? "OpenCode tool error" : undefined,
+          errorMessage: outcome.status === "error"
+            ? asString(state?.error) ?? "OpenCode tool error"
+            : undefined,
           inputTokens,
         });
         continue;
@@ -885,12 +900,8 @@ export function parseCodexOrOpenCodeJsonl(records: UnknownRecord[]): AgentRun {
         asString(item.file_path) ?? asString(item.path) ?? pending?.filePath,
       );
       const exitCode = asNumber(item.exit_code);
-      const statusStr = asString(item.status);
-      const isError =
-        (exitCode !== undefined && exitCode !== 0) ||
-        statusStr === "failed" ||
-        statusStr === "error";
-      const errorMessage = isError
+      const outcome = spanOutcome(exitCode !== undefined && exitCode !== 0 ? "error" : item.status);
+      const errorMessage = outcome.status === "error"
         ? asString(item.stderr) ??
           asString(item.aggregated_output) ??
           asString(item.error) ??
@@ -910,7 +921,7 @@ export function parseCodexOrOpenCodeJsonl(records: UnknownRecord[]): AgentRun {
         startMs,
         endMs,
         durationMs: endMs - startMs,
-        status: isError ? "error" : "ok",
+        ...outcome,
         toolName: itemType,
         command,
         filePath,
@@ -992,7 +1003,7 @@ export function parseCodexOrOpenCodeJsonl(records: UnknownRecord[]): AgentRun {
       startMs: pending.startMs,
       endMs,
       durationMs: 250,
-      status: "ok",
+      ...spanOutcome("pending"),
       toolName: pending.toolName,
       filePath: pending.filePath,
       command: pending.command,
@@ -1059,9 +1070,6 @@ export function parseChromeTrace(payload: unknown): AgentRun {
       const filePath = normalizeFilePath(asString(args?.filePath));
       const command = asString(args?.command);
       const model = asString(args?.model);
-      const statusRaw = asString(args?.status);
-      const status: SpanStatus =
-        statusRaw === "error" || statusRaw === "cancelled" ? statusRaw : "ok";
 
       spans.push({
         id: asString(args?.spanId) ?? `ct-${i + 1}`,
@@ -1073,7 +1081,7 @@ export function parseChromeTrace(payload: unknown): AgentRun {
         startMs: tsMs,
         endMs: tsMs + durMs,
         durationMs: durMs,
-        status,
+        ...spanOutcome(args?.status, args),
         toolName,
         filePath,
         command,
@@ -1106,9 +1114,6 @@ export function parseChromeTrace(payload: unknown): AgentRun {
         const toolName = asString(mergedArgs.toolName);
         const command = asString(mergedArgs.command);
         const model = asString(mergedArgs.model);
-        const statusRaw = asString(mergedArgs.status);
-        const status: SpanStatus =
-          statusRaw === "error" || statusRaw === "cancelled" ? statusRaw : "ok";
         spans.push({
           id: asString(mergedArgs.spanId) ?? `ct-${i + 1}`,
           traceId: asString(mergedArgs.traceId) ?? "chrome-trace",
@@ -1125,7 +1130,7 @@ export function parseChromeTrace(payload: unknown): AgentRun {
           startMs: open.startMs,
           endMs,
           durationMs: durMs,
-          status,
+          ...spanOutcome(mergedArgs.status, mergedArgs),
           toolName,
           filePath: normalizeFilePath(asString(mergedArgs.filePath)),
           command,
@@ -1172,14 +1177,7 @@ function parseGenericRecord(rec: UnknownRecord, idx: number, fallbackTraceId: st
   const name =
     asString(rec.name) ??
     (filePath ? `${toolName ?? "read"} ${filePath}` : command ? `cmd: ${command}` : `span-${idx + 1}`);
-  const statusRaw = asString(rec.status);
   const errorMessage = asString(rec.errorMessage ?? rec.error_message ?? rec.error);
-  const status: SpanStatus =
-    statusRaw === "error" || statusRaw === "failed" || Boolean(errorMessage)
-      ? "error"
-      : statusRaw === "cancelled"
-        ? "cancelled"
-        : "ok";
 
   return {
     id: asString(rec.id ?? rec.spanId ?? rec.span_id) ?? `span-${idx + 1}`,
@@ -1191,7 +1189,7 @@ function parseGenericRecord(rec: UnknownRecord, idx: number, fallbackTraceId: st
     startMs,
     endMs,
     durationMs,
-    status,
+    ...spanOutcome(errorMessage ? "error" : rec.status, rec.attributes),
     toolName,
     filePath,
     command,

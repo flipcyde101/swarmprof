@@ -364,6 +364,21 @@ const READ_TOOL_PATTERN =
 const READ_NAME_PATTERN = /^(read|read_file|view|view_file|cat|open_file)\b/i;
 const WRITE_TOOL_PATTERN =
   /^(?:(?:write|edit|patch|delete|remove|create|append)(?:_?file)?|multi_?edit|apply_?patch)(?:$|[\s:])/i;
+const EDITOR_MUTATIONS = new Set(["str_replace", "insert", "create", "undo_edit"]);
+
+function isFileWrite(span: Span, tool: string): boolean {
+  const name = tool || span.name.trim().split(/[\s:]/, 1)[0]!;
+  switch (name.toLowerCase()) {
+    case "str_replace_editor":
+      return EDITOR_MUTATIONS.has(span.command?.trim().toLowerCase() ?? "");
+    case "search_replace":
+    case "notebookedit":
+    case "file_change":
+      return true;
+    default:
+      return WRITE_TOOL_PATTERN.test(tool || span.name.trim());
+  }
+}
 
 function getReadTokenEstimate(span: Span): number {
   const input = safeNonNeg(span.inputTokens);
@@ -390,24 +405,29 @@ function getReadTokenEstimate(span: Span): number {
 
 function* fileReadGroups(spans: Span[]): Generator<[string, Span[]]> {
   const byFile = new Map<string, { reads: Map<string, Span>; writeEnds: number[] }>();
-  for (const span of spans) {
-    if (!span.filePath) continue;
-    const tool = span.toolName?.trim() ?? "";
-    const write = WRITE_TOOL_PATTERN.test(tool || span.name.trim());
-    if (write) {
-      if (span.status !== "ok" || span.attributes?.["swarm.incomplete"] === true) continue;
-    } else if (!READ_TOOL_PATTERN.test(tool) && !READ_NAME_PATTERN.test(span.name.trim())) {
-      continue;
+  function group(path: string) {
+    let file = byFile.get(path);
+    if (!file) {
+      file = { reads: new Map(), writeEnds: [] };
+      byFile.set(path, file);
     }
-    const file = byFile.get(span.filePath) ?? { reads: new Map<string, Span>(), writeEnds: [] };
-    if (write) {
-      file.writeEnds.push(span.endMs);
-    } else {
+    return file;
+  }
+  for (const span of spans) {
+    if (!span.filePath && !span.changedFiles?.length) continue;
+    const tool = span.toolName?.trim() ?? "";
+    if (isFileWrite(span, tool)) {
+      if (span.status !== "ok" || span.attributes?.["swarm.incomplete"] === true) continue;
+      if (span.changedFiles) {
+        for (const path of span.changedFiles) group(path).writeEnds.push(span.endMs);
+      } else if (span.filePath) {
+        group(span.filePath).writeEnds.push(span.endMs);
+      }
+    } else if (span.filePath && (READ_TOOL_PATTERN.test(tool) || READ_NAME_PATTERN.test(span.name.trim()))) {
       // Replayed records can repeat a span, while distinct agents can reuse local IDs.
       const key = JSON.stringify([span.traceId, span.agentId, span.id, span.startMs]);
-      file.reads.set(key, span);
+      group(span.filePath).reads.set(key, span);
     }
-    byFile.set(span.filePath, file);
   }
 
   for (const [filePath, { reads, writeEnds }] of byFile) {

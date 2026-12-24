@@ -76,6 +76,36 @@ export function normalizeFilePath(raw: string | undefined): string | undefined {
   return normalized.length > 0 ? normalized : undefined;
 }
 
+function toolPath(input: UnknownRecord | undefined): string | undefined {
+  return normalizeFilePath(
+    asString(input?.filePath) ??
+      asString(input?.file_path) ??
+      asString(input?.path) ??
+      asString(input?.target_file) ??
+      asString(input?.notebook_path),
+  );
+}
+
+// Keep a single timed span (and a single token charge) for the entire patch.
+function patchFiles(tool: string | undefined, changes: unknown): string[] | undefined {
+  if (tool?.toLowerCase() !== "file_change" || changes === undefined) return undefined;
+  if (!Array.isArray(changes)) return [];
+  const paths = new Set<string>();
+  for (const change of changes) {
+    // Chrome exports store normalized paths. Codex emits { path, kind } entries.
+    if (isRecord(change)) {
+      const { kind } = change;
+      if (kind !== undefined && kind !== "add" && kind !== "update" && kind !== "delete") continue;
+      if (change.error || change.is_error === true) continue;
+      const outcome = spanOutcome(change.status, change.attributes);
+      if (outcome.status !== "ok" || outcome.attributes?.["swarm.incomplete"]) continue;
+    }
+    const path = isRecord(change) ? toolPath(change) : normalizeFilePath(asString(change));
+    if (path) paths.add(path);
+  }
+  return [...paths];
+}
+
 function normalizeEpochNumberToMs(value: number): number | undefined {
   if (!Number.isFinite(value)) {
     return undefined;
@@ -176,6 +206,7 @@ function inferKind(
   }
   const lowerTool = (toolName ?? "").toLowerCase();
   const lowerName = (name ?? "").toLowerCase();
+  if (lowerTool === "str_replace_editor") return "tool";
   if (
     command ||
     lowerTool === "bash" ||
@@ -398,8 +429,7 @@ export function extractOtlpSpans(payload: unknown): Span[] {
             asString(spanAttrs["file.path"]) ??
               asString(spanAttrs["tool.file_path"]) ??
               asString(spanAttrs["code.filepath"]) ??
-              asString(parsedToolArgs?.file_path) ??
-              asString(parsedToolArgs?.path),
+              toolPath(parsedToolArgs),
           );
 
           const command =
@@ -452,7 +482,7 @@ export function extractOtlpSpans(payload: unknown): Span[] {
           const explicitKind = asString(spanAttrs["swarm.kind"]);
           let kind = inferKind(toolName, command, model, name, explicitKind);
           if (opName === "execute_tool") {
-            kind = command ? "command" : "tool";
+            kind = command && toolName?.toLowerCase() !== "str_replace_editor" ? "command" : "tool";
           } else if (opName === "chat" || opName === "text_completion") {
             kind = "llm";
           } else if (opName === "invoke_agent") {
@@ -532,10 +562,35 @@ function extractToolResultText(content: unknown): string | undefined {
   return undefined;
 }
 
+// Call IDs can be local to an agent. Some result records omit the agent entirely.
+class PendingTools<T extends { agentId: string }> {
+  private readonly byId = new Map<string, Map<string, T>>();
+
+  set(id: string, call: T) {
+    const calls = this.byId.get(id) ?? new Map<string, T>();
+    calls.set(call.agentId, call);
+    this.byId.set(id, calls);
+  }
+
+  take(id: string, agentId: string | undefined): T | undefined {
+    const calls = this.byId.get(id);
+    if (!calls) return undefined;
+    if (agentId === undefined && calls.size === 1) agentId = calls.keys().next().value;
+    if (agentId === undefined) return undefined;
+    const call = calls.get(agentId);
+    calls.delete(agentId);
+    if (!calls.size) this.byId.delete(id);
+    return call;
+  }
+
+  *values() {
+    for (const calls of this.byId.values()) yield* calls.values();
+  }
+}
+
 export function parseClaudeCodeJsonl(records: UnknownRecord[]): AgentRun {
   const spans: Span[] = [];
-  const pendingTools = new Map<
-    string,
+  const pendingTools = new PendingTools<
     {
       id: string;
       parentId?: string;
@@ -644,18 +699,14 @@ export function parseClaudeCodeJsonl(records: UnknownRecord[]): AgentRun {
       });
 
       if (Array.isArray(content)) {
-        for (const block of content) {
+        for (const [index, block] of content.entries()) {
           if (!isRecord(block) || block.type !== "tool_use") {
             continue;
           }
-          const toolUseId = asString(block.id) ?? `${uuid}-tool-${pendingTools.size + 1}`;
+          const toolUseId = asString(block.id) ?? `${uuid}-tool-${index + 1}`;
           const toolName = asString(block.name) ?? "tool";
           const input = isRecord(block.input) ? block.input : undefined;
-          const filePath = normalizeFilePath(
-            asString(input?.file_path) ??
-              asString(input?.path) ??
-              asString(input?.target_file),
-          );
+          const filePath = toolPath(input);
           const command = asString(input?.command) ?? asString(input?.cmd);
           const explicitTokens = asNumber(input?.tokens);
 
@@ -681,11 +732,10 @@ export function parseClaudeCodeJsonl(records: UnknownRecord[]): AgentRun {
         if (!toolUseId) {
           continue;
         }
-        const pending = pendingTools.get(toolUseId);
+        const pending = pendingTools.take(toolUseId, explicitAgent);
         if (!pending) {
           continue;
         }
-        pendingTools.delete(toolUseId);
         const endMs = Math.max(pending.startMs + 1, ts);
         const durationMs = endMs - pending.startMs;
         const outcome = spanOutcome(block.is_error === true ? "error" : block.status);
@@ -753,8 +803,7 @@ export function parseClaudeCodeJsonl(records: UnknownRecord[]): AgentRun {
 
 export function parseCodexOrOpenCodeJsonl(records: UnknownRecord[]): AgentRun {
   const spans: Span[] = [];
-  const pendingCalls = new Map<
-    string,
+  const pendingCalls = new PendingTools<
     {
       id: string;
       agentId: string;
@@ -788,11 +837,11 @@ export function parseCodexOrOpenCodeJsonl(records: UnknownRecord[]): AgentRun {
       traceId = threadId;
     }
 
-    const agentId =
+    const explicitAgent =
       asString(rec.agent_id) ??
       asString(rec.agentId) ??
-      asString(rec.agent) ??
-      "codex";
+      asString(rec.agent);
+    const agentId = explicitAgent ?? "codex";
     const explicitTs = parseTimestampMs(rec.timestamp) ?? parseTimestampMs(rec.ts);
     const ts = explicitTs !== undefined ? explicitTs : (clock += 500);
     if (explicitTs !== undefined) {
@@ -813,11 +862,7 @@ export function parseCodexOrOpenCodeJsonl(records: UnknownRecord[]): AgentRun {
       if (partType === "tool") {
         const toolName = asString(part.tool) ?? "tool";
         const input = isRecord(state?.input) ? state.input : undefined;
-        const filePath = normalizeFilePath(
-          asString(input?.filePath) ??
-            asString(input?.file_path) ??
-            asString(input?.path),
-        );
+        const filePath = toolPath(input);
         const command = asString(input?.command);
         const status = state?.status ?? (explicitEnd === undefined ? "pending" : undefined);
         const outcome = spanOutcome(state?.error !== undefined ? "error" : status);
@@ -891,25 +936,22 @@ export function parseCodexOrOpenCodeJsonl(records: UnknownRecord[]): AgentRun {
       const itemType = asString(item.type) ?? "tool";
 
       if (type === "item.started") {
-        pendingCalls.set(itemId, {
+        pendingCalls.set(`item:${itemId}`, {
           id: itemId,
           agentId,
           toolName: itemType,
           command: asString(item.command),
-          filePath: normalizeFilePath(asString(item.file_path) ?? asString(item.path)),
+          filePath: toolPath(item),
           startMs: ts,
         });
         continue;
       }
 
-      const pending = pendingCalls.get(itemId);
-      pendingCalls.delete(itemId);
+      const pending = pendingCalls.take(`item:${itemId}`, explicitAgent);
       const startMs = pending?.startMs ?? Math.max(0, ts - (asNumber(item.duration_ms) ?? 200));
       const endMs = Math.max(startMs, ts);
       const command = asString(item.command) ?? pending?.command;
-      const filePath = normalizeFilePath(
-        asString(item.file_path) ?? asString(item.path) ?? pending?.filePath,
-      );
+      const filePath = toolPath(item) ?? pending?.filePath;
       const exitCode = asNumber(item.exit_code);
       const failed = (exitCode !== undefined && exitCode !== 0) || Boolean(item.error);
       const outcome = spanOutcome(failed ? "error" : item.status);
@@ -923,7 +965,7 @@ export function parseCodexOrOpenCodeJsonl(records: UnknownRecord[]): AgentRun {
       spans.push({
         id: itemId,
         traceId,
-        agentId,
+        agentId: pending?.agentId ?? agentId,
         name: command
           ? `bash: ${command}`
           : filePath
@@ -937,6 +979,7 @@ export function parseCodexOrOpenCodeJsonl(records: UnknownRecord[]): AgentRun {
         toolName: itemType,
         command,
         filePath,
+        changedFiles: patchFiles(itemType, item.changes),
         errorMessage: errorMessage?.split("\n")[0]?.slice(0, 200),
         inputTokens:
           asNumber(item.tokens) ?? estimateTokensFromContent(item.aggregated_output),
@@ -951,19 +994,18 @@ export function parseCodexOrOpenCodeJsonl(records: UnknownRecord[]): AgentRun {
         const callId = asString(payload.call_id) ?? `call-${i + 1}`;
         const toolName = asString(payload.name) ?? "tool";
         const args = tryParseJsonRecord(asString(payload.arguments));
-        pendingCalls.set(callId, {
+        pendingCalls.set(`call:${callId}`, {
           id: callId,
           agentId,
           toolName,
-          filePath: normalizeFilePath(asString(args?.file_path) ?? asString(args?.path)),
+          filePath: toolPath(args),
           command: asString(args?.command) ?? asString(args?.cmd),
           startMs: ts,
         });
       } else if (payloadType === "function_call_output") {
         const callId = asString(payload.call_id);
-        const pending = callId ? pendingCalls.get(callId) : undefined;
+        const pending = callId ? pendingCalls.take(`call:${callId}`, explicitAgent) : undefined;
         if (callId && pending) {
-          pendingCalls.delete(callId);
           const endMs = Math.max(pending.startMs + 1, ts);
           const outputStr = asString(payload.output) ?? "";
           const inferredKind = inferKind(pending.toolName, pending.command);
@@ -1080,7 +1122,7 @@ export function parseChromeTrace(payload: unknown): AgentRun {
       const durMs = Math.max(0, durUs / 1000);
       const name = asString(ev.name) ?? `event-${i + 1}`;
       const toolName = asString(args?.toolName);
-      const filePath = normalizeFilePath(asString(args?.filePath));
+      const filePath = toolPath(args);
       const command = asString(args?.command);
       const model = asString(args?.model);
 
@@ -1097,6 +1139,7 @@ export function parseChromeTrace(payload: unknown): AgentRun {
         ...spanOutcome(args?.status, args),
         toolName,
         filePath,
+        changedFiles: patchFiles(toolName, args?.changedFiles ?? args?.changes),
         command,
         errorMessage: asString(args?.errorMessage),
         inputTokens: asNumber(args?.inputTokens),
@@ -1145,7 +1188,8 @@ export function parseChromeTrace(payload: unknown): AgentRun {
           durationMs: durMs,
           ...spanOutcome(mergedArgs.status, mergedArgs),
           toolName,
-          filePath: normalizeFilePath(asString(mergedArgs.filePath)),
+          filePath: toolPath(mergedArgs),
+          changedFiles: patchFiles(toolName, mergedArgs.changedFiles ?? mergedArgs.changes),
           command,
           errorMessage: asString(mergedArgs.errorMessage),
           inputTokens: asNumber(mergedArgs.inputTokens),
@@ -1182,10 +1226,9 @@ function parseGenericRecord(rec: UnknownRecord, idx: number, fallbackTraceId: st
   const durationMs = durationExplicit ?? Math.max(0, endMs - startMs);
 
   const toolName = asString(rec.toolName ?? rec.tool_name ?? rec.tool);
-  const filePath = normalizeFilePath(
-    asString(rec.filePath ?? rec.file_path ?? rec.path ?? rec.file),
-  );
-  const command = asString(rec.command ?? rec.cmd);
+  const input = isRecord(rec.input) ? rec.input : undefined;
+  const filePath = toolPath(rec) ?? normalizeFilePath(asString(rec.file)) ?? toolPath(input);
+  const command = asString(rec.command ?? rec.cmd ?? input?.command);
   const model = asString(rec.model);
   const name =
     asString(rec.name) ??
@@ -1207,6 +1250,7 @@ function parseGenericRecord(rec: UnknownRecord, idx: number, fallbackTraceId: st
     ...spanOutcome(errorMessage ? "error" : status, rec.attributes),
     toolName,
     filePath,
+    changedFiles: patchFiles(toolName, rec.changes ?? rec.changedFiles),
     command,
     errorMessage,
     inputTokens: asNumber(rec.inputTokens ?? rec.input_tokens),

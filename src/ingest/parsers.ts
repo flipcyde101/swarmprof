@@ -25,17 +25,25 @@ function isRecord(value: unknown): value is UnknownRecord {
 }
 
 function spanOutcome(status: unknown, attrs?: unknown): Pick<Span, "status" | "attributes"> {
-  if (status === "error" || status === "failed") return { status: "error" };
-  if (status === "cancelled") return { status: "cancelled" };
-  // An estimated end keeps an unfinished tool visible but cannot confirm a file change.
-  if (
-    status === "pending" ||
-    status === "running" ||
-    (isRecord(attrs) && attrs["swarm.incomplete"] === true)
-  ) {
-    return { status: "ok", attributes: { "swarm.incomplete": true } };
+  const value = typeof status === "string" ? status.trim().toLowerCase() : status;
+  switch (value) {
+    case "error":
+    case "failed":
+      return { status: "error" };
+    case "cancelled":
+    case "canceled":
+    case "declined":
+    case "rejected":
+      return { status: "cancelled" };
+    case undefined: // A paired result or a complete span may omit status.
+    case "ok":
+    case "success":
+    case "succeeded":
+    case "completed":
+      if (!isRecord(attrs) || attrs["swarm.incomplete"] !== true) return { status: "ok" };
   }
-  return { status: "ok" };
+  // Pending, running, in_progress and unrecognized outcomes cannot confirm a write.
+  return { status: "ok", attributes: { "swarm.incomplete": true } };
 }
 
 function asString(value: unknown): string | undefined {
@@ -366,6 +374,7 @@ export function extractOtlpSpans(payload: unknown): Span[] {
           if (parsedStart === undefined && parsedEnd === undefined) {
             continue;
           }
+          if (parsedEnd === undefined) spanAttrs["swarm.incomplete"] = true;
           const startMs = parsedStart ?? parsedEnd ?? 0;
           const endMs = Math.max(startMs, parsedEnd ?? startMs);
           const durationMs = Math.max(0, endMs - startMs);
@@ -679,7 +688,7 @@ export function parseClaudeCodeJsonl(records: UnknownRecord[]): AgentRun {
         pendingTools.delete(toolUseId);
         const endMs = Math.max(pending.startMs + 1, ts);
         const durationMs = endMs - pending.startMs;
-        const isError = block.is_error === true;
+        const outcome = spanOutcome(block.is_error === true ? "error" : block.status);
         const resultText = extractToolResultText(block.content);
         const resultTokens =
           pending.explicitTokens ??
@@ -701,11 +710,11 @@ export function parseClaudeCodeJsonl(records: UnknownRecord[]): AgentRun {
           startMs: pending.startMs,
           endMs,
           durationMs,
-          status: isError ? "error" : "ok",
+          ...outcome,
           toolName: pending.toolName,
           filePath: pending.filePath,
           command: pending.command,
-          errorMessage: isError
+          errorMessage: outcome.status === "error"
             ? (resultText ?? "Tool execution error").split("\n")[0]?.slice(0, 200)
             : undefined,
           inputTokens: resultTokens,
@@ -798,7 +807,8 @@ export function parseCodexOrOpenCodeJsonl(records: UnknownRecord[]): AgentRun {
       const state = isRecord(part.state) ? part.state : undefined;
       const time = isRecord(state?.time) ? state.time : undefined;
       const startMs = parseTimestampMs(time?.start) ?? ts;
-      const endMs = parseTimestampMs(time?.end) ?? startMs + 100;
+      const explicitEnd = parseTimestampMs(time?.end);
+      const endMs = explicitEnd ?? startMs + 100;
 
       if (partType === "tool") {
         const toolName = asString(part.tool) ?? "tool";
@@ -809,7 +819,8 @@ export function parseCodexOrOpenCodeJsonl(records: UnknownRecord[]): AgentRun {
             asString(input?.path),
         );
         const command = asString(input?.command);
-        const outcome = spanOutcome(state?.error !== undefined ? "error" : state?.status);
+        const status = state?.status ?? (explicitEnd === undefined ? "pending" : undefined);
+        const outcome = spanOutcome(state?.error !== undefined ? "error" : status);
         const tokensObj = isRecord(rec.tokens) ? rec.tokens : undefined;
         const inputTokens =
           asNumber(tokensObj?.input) ??
@@ -900,7 +911,8 @@ export function parseCodexOrOpenCodeJsonl(records: UnknownRecord[]): AgentRun {
         asString(item.file_path) ?? asString(item.path) ?? pending?.filePath,
       );
       const exitCode = asNumber(item.exit_code);
-      const outcome = spanOutcome(exitCode !== undefined && exitCode !== 0 ? "error" : item.status);
+      const failed = (exitCode !== undefined && exitCode !== 0) || Boolean(item.error);
+      const outcome = spanOutcome(failed ? "error" : item.status);
       const errorMessage = outcome.status === "error"
         ? asString(item.stderr) ??
           asString(item.aggregated_output) ??
@@ -962,6 +974,7 @@ export function parseCodexOrOpenCodeJsonl(records: UnknownRecord[]): AgentRun {
               (/exit code:\s*[1-9]/i.test(outputStr) ||
                 /\berror\s+TS\d+/.test(outputStr) ||
                 /\bFAIL\b/.test(outputStr)));
+          const outcome = spanOutcome(isError ? "error" : payload.status);
           spans.push({
             id: pending.id,
             traceId,
@@ -975,11 +988,11 @@ export function parseCodexOrOpenCodeJsonl(records: UnknownRecord[]): AgentRun {
             startMs: pending.startMs,
             endMs,
             durationMs: endMs - pending.startMs,
-            status: isError ? "error" : "ok",
+            ...outcome,
             toolName: pending.toolName,
             filePath: pending.filePath,
             command: pending.command,
-            errorMessage: isError ? outputStr.split("\n")[0]?.slice(0, 200) : undefined,
+            errorMessage: outcome.status === "error" ? outputStr.split("\n")[0]?.slice(0, 200) : undefined,
             inputTokens: estimateTokensFromContent(outputStr),
           });
         }
@@ -1178,6 +1191,8 @@ function parseGenericRecord(rec: UnknownRecord, idx: number, fallbackTraceId: st
     asString(rec.name) ??
     (filePath ? `${toolName ?? "read"} ${filePath}` : command ? `cmd: ${command}` : `span-${idx + 1}`);
   const errorMessage = asString(rec.errorMessage ?? rec.error_message ?? rec.error);
+  const hasEnd = endExplicit !== undefined || durationExplicit !== undefined;
+  const status = rec.status ?? (hasEnd ? undefined : "pending");
 
   return {
     id: asString(rec.id ?? rec.spanId ?? rec.span_id) ?? `span-${idx + 1}`,
@@ -1189,7 +1204,7 @@ function parseGenericRecord(rec: UnknownRecord, idx: number, fallbackTraceId: st
     startMs,
     endMs,
     durationMs,
-    ...spanOutcome(errorMessage ? "error" : rec.status, rec.attributes),
+    ...spanOutcome(errorMessage ? "error" : status, rec.attributes),
     toolName,
     filePath,
     command,

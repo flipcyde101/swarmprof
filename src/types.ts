@@ -25,6 +25,8 @@ export interface Span {
   status: SpanStatus;
   toolName?: string;
   filePath?: string;
+  /** File targets of a single multi-file patch, excluding unsuccessful changes. */
+  changedFiles?: string[];
   command?: string;
   errorMessage?: string;
   inputTokens?: number;

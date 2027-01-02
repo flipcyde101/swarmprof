@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { isDeepStrictEqual } from "node:util";
+import { editorMutations } from "../editor-tools.js";
 import type {
   AgentRun,
   AttributeValue,
@@ -206,7 +208,7 @@ function inferKind(
   }
   const lowerTool = (toolName ?? "").toLowerCase();
   const lowerName = (name ?? "").toLowerCase();
-  if (lowerTool === "str_replace_editor") return "tool";
+  if (editorMutations(toolName)) return "tool";
   if (
     command ||
     lowerTool === "bash" ||
@@ -482,7 +484,7 @@ export function extractOtlpSpans(payload: unknown): Span[] {
           const explicitKind = asString(spanAttrs["swarm.kind"]);
           let kind = inferKind(toolName, command, model, name, explicitKind);
           if (opName === "execute_tool") {
-            kind = command && toolName?.toLowerCase() !== "str_replace_editor" ? "command" : "tool";
+            kind = command && !editorMutations(toolName) ? "command" : "tool";
           } else if (opName === "chat" || opName === "text_completion") {
             kind = "llm";
           } else if (opName === "invoke_agent") {
@@ -588,23 +590,114 @@ class PendingTools<T extends { agentId: string }> {
   }
 }
 
+interface ClaudeEvent {
+  index: number;
+  explicitAgent?: string;
+  isSidechain: boolean;
+}
+
+interface ClaudeCall extends ClaudeEvent {
+  span: Span;
+}
+
+interface ClaudeResult extends ClaudeEvent {
+  receiptId?: string;
+  ts: number;
+  block: UnknownRecord;
+}
+
+interface ClaudeTools {
+  sessionId?: string;
+  calls: ClaudeCall[];
+  results: ClaudeResult[];
+}
+
+function indexClaudeResults(results: ClaudeResult[]) {
+  // null marks conflicting copies. Neither a status nor a token count is
+  // trustworthy if a receipt changes content or is replayed under another name.
+  const byAgent = new Map<string | undefined, ClaudeResult | null>();
+  const receipts = new Map<string, ClaudeResult>();
+  for (const result of results) {
+    const { explicitAgent, receiptId } = result;
+    if (receiptId) {
+      const replay = receipts.get(receiptId);
+      if (replay && replay.explicitAgent !== explicitAgent) {
+        byAgent.set(replay.explicitAgent, null);
+        byAgent.set(explicitAgent, null);
+        continue;
+      }
+      receipts.set(receiptId, result);
+    }
+    const previous = byAgent.get(explicitAgent);
+    if (previous === undefined) {
+      byAgent.set(explicitAgent, result);
+    } else if (previous && (
+      previous.isSidechain !== result.isSidechain || !isDeepStrictEqual(previous.block, result.block)
+    )) {
+      byAgent.set(explicitAgent, null);
+    }
+  }
+  return byAgent;
+}
+
+// Resolve a whole (session, tool_use_id) group before accepting a fallback.
+// A display lane such as "main" is not evidence of an explicit caller.
+function pairClaudeTools({ calls, results }: ClaudeTools) {
+  if (!calls.length || !results.length) return;
+  const counts = new Map<string | undefined, number>();
+  for (const call of calls) {
+    counts.set(call.explicitAgent, (counts.get(call.explicitAgent) ?? 0) + 1);
+  }
+
+  const byAgent = indexClaudeResults(results);
+  const [onlyResult] = byAgent.size === 1 ? byAgent.values() : [];
+  for (const call of calls) {
+    const { span, explicitAgent } = call;
+    if (counts.get(explicitAgent) !== 1) continue;
+    let result = explicitAgent !== undefined ? byAgent.get(explicitAgent) : undefined;
+    if (result === undefined && onlyResult && call.isSidechain === onlyResult.isSidechain) {
+      // Never assign a leftover receipt by elimination. An unnamed result
+      // can still refer to the sole call preceding it before later ID reuse.
+      const beforeReuse = onlyResult.explicitAgent === undefined && call === calls[0] &&
+        calls[1] && onlyResult.index < calls[1].index;
+      if ((calls.length === 1 || beforeReuse) &&
+          (explicitAgent === undefined || onlyResult.explicitAgent === undefined)) {
+        result = onlyResult;
+      }
+    }
+    if (!result || result.index <= call.index || result.ts < span.startMs) continue;
+
+    const { block } = result;
+    const outcome = spanOutcome(block.is_error === true ? "error" : block.status);
+    span.status = outcome.status;
+    span.attributes = outcome.attributes;
+    if (explicitAgent === undefined && result.explicitAgent !== undefined) {
+      span.attributes = { ...span.attributes, "swarm.result_agent_id": result.explicitAgent };
+    }
+    span.endMs = Math.max(span.startMs + 1, result.ts);
+    span.durationMs = span.endMs - span.startMs;
+    span.inputTokens ??= asNumber(block.tokens) ?? estimateTokensFromContent(block.content);
+    if (span.status === "error") {
+      const text = extractToolResultText(block.content) ?? "Tool execution error";
+      span.errorMessage = text.split("\n")[0]?.slice(0, 200);
+    }
+  }
+}
+
 export function parseClaudeCodeJsonl(records: UnknownRecord[]): AgentRun {
   const spans: Span[] = [];
-  const pendingTools = new PendingTools<
-    {
-      id: string;
-      parentId?: string;
-      traceId: string;
-      agentId: string;
-      toolName: string;
-      filePath?: string;
-      command?: string;
-      startMs: number;
-      explicitTokens?: number;
+  const groups = new Map<string, ClaudeTools>();
+  function group(sessionId: string | undefined, id: string) {
+    const key = JSON.stringify([sessionId, id]);
+    let tools = groups.get(key);
+    if (!tools) {
+      tools = { sessionId, calls: [], results: [] };
+      groups.set(key, tools);
     }
-  >();
+    return tools;
+  }
 
-  let sessionTraceId = "claude-session";
+  let sessionTraceId: string | undefined;
   const lastTimestampByAgent = new Map<string, number>();
   let firstRealTs: number | undefined;
   for (const r of records) {
@@ -622,9 +715,8 @@ export function parseClaudeCodeJsonl(records: UnknownRecord[]): AgentRun {
       continue;
     }
     const sessionId = asString(rec.sessionId);
-    if (sessionId && sessionTraceId === "claude-session") {
-      sessionTraceId = sessionId;
-    }
+    sessionTraceId ??= sessionId;
+    const traceId = sessionId ?? "claude-session";
 
     const explicitAgent =
       asString(rec.agentId) ??
@@ -658,8 +750,9 @@ export function parseClaudeCodeJsonl(records: UnknownRecord[]): AgentRun {
       fallbackClock = Math.max(fallbackClock, explicitTs);
     }
 
-    const prevAgentTs = lastTimestampByAgent.get(agentId);
-    lastTimestampByAgent.set(agentId, ts);
+    const lane = JSON.stringify([sessionId, agentId]);
+    const prevAgentTs = lastTimestampByAgent.get(lane);
+    lastTimestampByAgent.set(lane, ts);
 
     const uuid = asString(rec.uuid) ?? `cc-${i + 1}`;
     const parentUuid = asString(rec.parentUuid);
@@ -683,7 +776,7 @@ export function parseClaudeCodeJsonl(records: UnknownRecord[]): AgentRun {
 
       spans.push({
         id: uuid,
-        traceId: sessionTraceId,
+        traceId,
         parentId: parentUuid,
         agentId,
         name: model ? `llm:${model}` : "llm:claude",
@@ -703,102 +796,43 @@ export function parseClaudeCodeJsonl(records: UnknownRecord[]): AgentRun {
           if (!isRecord(block) || block.type !== "tool_use") {
             continue;
           }
-          const toolUseId = asString(block.id) ?? `${uuid}-tool-${index + 1}`;
+          const toolUseId = asString(block.id);
           const toolName = asString(block.name) ?? "tool";
           const input = isRecord(block.input) ? block.input : undefined;
           const filePath = toolPath(input);
           const command = asString(input?.command) ?? asString(input?.cmd);
-          const explicitTokens = asNumber(input?.tokens);
-
-          pendingTools.set(toolUseId, {
-            id: toolUseId,
-            parentId: uuid,
-            traceId: sessionTraceId,
-            agentId,
-            toolName,
-            filePath,
-            command,
-            startMs: ts,
-            explicitTokens,
-          });
+          const label = filePath ? `${toolName} ${filePath}` : command ? `${toolName}: ${command}` : toolName;
+          const span: Span = {
+            id: toolUseId ?? `${uuid}-tool-${index + 1}`,
+            parentId: uuid, traceId, agentId, name: label,
+            kind: inferKind(toolName, command, undefined, label),
+            startMs: ts, endMs: ts + 250, durationMs: 250,
+            ...spanOutcome("pending"),
+            toolName, filePath, command, inputTokens: asNumber(input?.tokens),
+          };
+          spans.push(span);
+          // Generated span IDs are for display only.
+          if (toolUseId) {
+            group(sessionId, toolUseId).calls.push({ index: i, explicitAgent, isSidechain, span });
+          }
         }
       }
     } else if ((role === "user" || rec.type === "user") && Array.isArray(content)) {
-      for (const block of content) {
-        if (!isRecord(block) || block.type !== "tool_result") {
-          continue;
-        }
-        const toolUseId = asString(block.tool_use_id);
-        if (!toolUseId) {
-          continue;
-        }
-        const pending = pendingTools.take(toolUseId, explicitAgent);
-        if (!pending) {
-          continue;
-        }
-        const endMs = Math.max(pending.startMs + 1, ts);
-        const durationMs = endMs - pending.startMs;
-        const outcome = spanOutcome(block.is_error === true ? "error" : block.status);
-        const resultText = extractToolResultText(block.content);
-        const resultTokens =
-          pending.explicitTokens ??
-          asNumber(block.tokens) ??
-          estimateTokensFromContent(block.content);
-        const label = pending.filePath
-          ? `${pending.toolName} ${pending.filePath}`
-          : pending.command
-            ? `${pending.toolName}: ${pending.command}`
-            : pending.toolName;
-
-        spans.push({
-          id: pending.id,
-          traceId: pending.traceId,
-          parentId: pending.parentId,
-          agentId: pending.agentId,
-          name: label,
-          kind: inferKind(pending.toolName, pending.command, undefined, label),
-          startMs: pending.startMs,
-          endMs,
-          durationMs,
-          ...outcome,
-          toolName: pending.toolName,
-          filePath: pending.filePath,
-          command: pending.command,
-          errorMessage: outcome.status === "error"
-            ? (resultText ?? "Tool execution error").split("\n")[0]?.slice(0, 200)
-            : undefined,
-          inputTokens: resultTokens,
-        });
+      for (const [index, block] of content.entries()) {
+        if (!isRecord(block) || block.type !== "tool_result") continue;
+        const id = asString(block.tool_use_id);
+        if (!id) continue;
+        const receiptId = asString(rec.uuid) ? `${uuid}:${index}` : undefined;
+        group(sessionId, id).results.push({ index: i, explicitAgent, isSidechain, ts, block, receiptId });
       }
     }
   }
 
-  for (const pending of pendingTools.values()) {
-    const endMs = pending.startMs + 250;
-    const label = pending.filePath
-      ? `${pending.toolName} ${pending.filePath}`
-      : pending.command
-        ? `${pending.toolName}: ${pending.command}`
-        : pending.toolName;
-    spans.push({
-      id: pending.id,
-      traceId: pending.traceId,
-      parentId: pending.parentId,
-      agentId: pending.agentId,
-      name: label,
-      kind: inferKind(pending.toolName, pending.command, undefined, label),
-      startMs: pending.startMs,
-      endMs,
-      durationMs: 250,
-      ...spanOutcome("pending"),
-      toolName: pending.toolName,
-      filePath: pending.filePath,
-      command: pending.command,
-      inputTokens: pending.explicitTokens,
-    });
+  for (const tools of groups.values()) {
+    // Only use file-local IDs when the entire transcript omits session IDs.
+    if (tools.sessionId || !sessionTraceId) pairClaudeTools(tools);
   }
-
-  return buildRun(spans, "claude-code", PARSER_VERSIONS["claude-code"], sessionTraceId);
+  return buildRun(spans, "claude-code", PARSER_VERSIONS["claude-code"], sessionTraceId ?? "claude-session");
 }
 
 export function parseCodexOrOpenCodeJsonl(records: UnknownRecord[]): AgentRun {
@@ -1068,6 +1102,13 @@ export function parseCodexOrOpenCodeJsonl(records: UnknownRecord[]): AgentRun {
   return buildRun(spans, "codex", PARSER_VERSIONS.codex, traceId);
 }
 
+function chromeOutcome(args?: UnknownRecord) {
+  const outcome = spanOutcome(args?.status, args);
+  const resultAgent = asString(args?.["swarm.result_agent_id"]);
+  if (resultAgent) outcome.attributes = { ...outcome.attributes, "swarm.result_agent_id": resultAgent };
+  return outcome;
+}
+
 export function parseChromeTrace(payload: unknown): AgentRun {
   const events: unknown[] = Array.isArray(payload)
     ? payload
@@ -1136,7 +1177,7 @@ export function parseChromeTrace(payload: unknown): AgentRun {
         startMs: tsMs,
         endMs: tsMs + durMs,
         durationMs: durMs,
-        ...spanOutcome(args?.status, args),
+        ...chromeOutcome(args),
         toolName,
         filePath,
         changedFiles: patchFiles(toolName, args?.changedFiles ?? args?.changes),
@@ -1186,7 +1227,7 @@ export function parseChromeTrace(payload: unknown): AgentRun {
           startMs: open.startMs,
           endMs,
           durationMs: durMs,
-          ...spanOutcome(mergedArgs.status, mergedArgs),
+          ...chromeOutcome(mergedArgs),
           toolName,
           filePath: toolPath(mergedArgs),
           changedFiles: patchFiles(toolName, mergedArgs.changedFiles ?? mergedArgs.changes),

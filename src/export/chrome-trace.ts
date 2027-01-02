@@ -65,6 +65,8 @@ export function buildChromeTrace(run: AgentRun): ChromeTraceDocument {
     if (span.filePath !== undefined) args.filePath = span.filePath;
     if (span.changedFiles !== undefined) args.changedFiles = span.changedFiles;
     if (span.attributes?.["swarm.incomplete"] === true) args["swarm.incomplete"] = true;
+    const resultAgent = span.attributes?.["swarm.result_agent_id"];
+    if (typeof resultAgent === "string") args["swarm.result_agent_id"] = resultAgent;
     if (span.command !== undefined) args.command = span.command;
     if (span.errorMessage !== undefined) args.errorMessage = span.errorMessage;
     if (span.model !== undefined) args.model = span.model;

@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { editorMutations } from "../editor-tools.js";
 import type {
   AgentRun,
   AttributeValue,
@@ -206,7 +207,7 @@ function inferKind(
   }
   const lowerTool = (toolName ?? "").toLowerCase();
   const lowerName = (name ?? "").toLowerCase();
-  if (lowerTool === "str_replace_editor") return "tool";
+  if (editorMutations(toolName)) return "tool";
   if (
     command ||
     lowerTool === "bash" ||
@@ -482,7 +483,7 @@ export function extractOtlpSpans(payload: unknown): Span[] {
           const explicitKind = asString(spanAttrs["swarm.kind"]);
           let kind = inferKind(toolName, command, model, name, explicitKind);
           if (opName === "execute_tool") {
-            kind = command && toolName?.toLowerCase() !== "str_replace_editor" ? "command" : "tool";
+            kind = command && !editorMutations(toolName) ? "command" : "tool";
           } else if (opName === "chat" || opName === "text_completion") {
             kind = "llm";
           } else if (opName === "invoke_agent") {

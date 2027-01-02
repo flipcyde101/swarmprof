@@ -122,6 +122,52 @@ describe("edit outcomes", () => {
 });
 
 describe("edit tools", () => {
+  const editor = "str_replace_based_edit_tool";
+
+  it.each(["create", "insert", "str_replace"])("splits reads after a successful Claude 4 %s", (command) => {
+    const run = jsonl([
+      ...claudeTool("A", "Read", 100, { path: file }, { tokens: 100 }),
+      ...claudeTool("edit", editor, 200, { path: file, command }, { tokens: 37 })
+        .map((record) => ({ ...record, agentId: "X" })),
+      ...claudeTool("B", "Read", 210, { path: file }, { tokens: 100 }),
+    ]);
+    for (const trace of [run, parseTrace(exportChromeTraceJson(run))]) {
+      expect(analyzeRun(trace).tokens).toMatchObject({ totalTokens: 237, wastedDuplicateReadTokens: 0 });
+      expect(duplicateIds(trace)).toEqual([]);
+      expect(trace.spans.find((span) => span.id === "edit")).toMatchObject({
+        kind: "tool", toolName: editor, command, filePath: file, agentId: "X", inputTokens: 37,
+      });
+    }
+  });
+
+  it.each([
+    { command: "view" }, { command: "undo_edit" }, { command: "preview" }, { command: undefined },
+    { tool: editor + "_info" }, { file: "src/b.ts" }, { status: "error" }, { status: "running" },
+    { status: "rejected" }, { durationMs: undefined }, { durationMs: 801 },
+  ])("preserves duplicates without a completed same-file mutation %j", (change) => {
+    const operation = { ...edit, tool: editor, command: "insert", ...change };
+    const run = parseGenericJsonl([read("A", 0), operation, read("B", 1000)]);
+    expect(analyzeRun(run).tokens.wastedDuplicateReadTokens).toBe(100);
+    checkBoundary(run, false);
+  });
+
+  it("distinguishes editor commands from shell commands in generic and OTLP spans", () => {
+    const tools = [editor, "str_replace_editor", "bash"];
+    const generic = parseGenericJsonl(tools.map((tool, i) => ({ ...edit, id: String(i), tool, command: "insert" })));
+    const spans = tools.map((tool, i) => ({
+      spanId: String(i), startTimeUnixNano: 0, endTimeUnixNano: 10000000,
+      attributes: [
+        { key: "gen_ai.operation.name", value: { stringValue: "execute_tool" } },
+        { key: "gen_ai.tool.name", value: { stringValue: tool } },
+        { key: "tool.command", value: { stringValue: "insert" } },
+      ],
+    }));
+    const otlp = parseTrace(JSON.stringify({ resourceSpans: [{ scopeSpans: [{ spans }] }] }));
+    for (const trace of [generic, otlp]) {
+      expect(trace.spans.map((span) => span.kind)).toEqual(["tool", "tool", "command"]);
+    }
+  });
+
   it.each([
     ["str_replace_editor", { path: file, command: "str_replace", old_str: "a", new_str: "b" }],
     ["search_replace", { target_file: file, old_string: "a", new_string: "b" }],

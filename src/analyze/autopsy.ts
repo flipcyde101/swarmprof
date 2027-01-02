@@ -1,3 +1,4 @@
+import { editorMutations } from "../editor-tools.js";
 import type {
   AgentLane,
   AgentRun,
@@ -364,13 +365,12 @@ const READ_TOOL_PATTERN =
 const READ_NAME_PATTERN = /^(read|read_file|view|view_file|cat|open_file)\b/i;
 const WRITE_TOOL_PATTERN =
   /^(?:(?:write|edit|patch|delete|remove|create|append)(?:_?file)?|multi_?edit|apply_?patch)(?:$|[\s:])/i;
-const EDITOR_MUTATIONS = new Set(["str_replace", "insert", "create", "undo_edit"]);
 
 function isFileWrite(span: Span, tool: string): boolean {
   const name = tool || span.name.trim().split(/[\s:]/, 1)[0]!;
+  const mutations = editorMutations(name);
+  if (mutations) return mutations.has(span.command?.trim().toLowerCase() ?? "");
   switch (name.toLowerCase()) {
-    case "str_replace_editor":
-      return EDITOR_MUTATIONS.has(span.command?.trim().toLowerCase() ?? "");
     case "search_replace":
     case "notebookedit":
     case "file_change":
